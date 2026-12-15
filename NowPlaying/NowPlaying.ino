@@ -31,7 +31,6 @@
 #include <Preferences.h>
 #define XPOWERS_CHIP_AXP2101
 #include <XPowersLib.h>
-#include "TouchDrvCSTXXX.hpp"
 #include "pin_config.h"
 
 #define ART 234
@@ -66,12 +65,8 @@ Arduino_Canvas *gfx0 = new Arduino_Canvas(LCD_WIDTH, LCD_HEIGHT, panel);
 Arduino_Canvas *gfx1 = new Arduino_Canvas(LCD_WIDTH, LCD_HEIGHT, panel);
 Arduino_Canvas *gfx = gfx0;
 
-// Tactil: H0175Y003AMT003 usa CST820 (0x15); panel original Waveshare usa CST9217 (0x5A).
-TouchDrvCST816  touchCst820;
-TouchDrvCST92xx touchCst9217;
-TouchDrvInterface *touch = nullptr;
-static uint8_t gTouchAddr = TOUCH_ADDR_CST820;
-static bool gTouchIsCst820 = false;
+// Tactil CST820 (H0175Y003AMT003, I2C 0x15) leido directo por Wire (sin SensorLib)
+static bool cst820Inited = false;
 
 // Wi-Fi TCP + descubrimiento UDP
 static WiFiServer tcpServer(TCP_PORT);
@@ -437,66 +432,57 @@ static void sendCtrlCmd(uint8_t cmd) {
   Serial.write(cmd);
 }
 
+static bool cst820DisableSleep() {
+  Wire.beginTransmission(TOUCH_ADDR_CST820);
+  Wire.write(0xFE);  // CST820_REG_AUTO_SLP
+  Wire.write(0x01);  // disable auto-sleep
+  return Wire.endTransmission() == 0;
+}
+
 static void initTouch() {
-  touchCst820.setPins(TP_RESET, TP_INT);
-  touchCst9217.setPins(TP_RESET, TP_INT);
-  for (int i = 0; i < 3 && !touch; i++) {
-    if (touchCst820.begin(Wire, TOUCH_ADDR_CST820, IIC_SDA, IIC_SCL)) {
-      touch = &touchCst820;
-      gTouchAddr = TOUCH_ADDR_CST820;
-      gTouchIsCst820 = true;
-    } else if (touchCst9217.begin(Wire, TOUCH_ADDR_CST9217, IIC_SDA, IIC_SCL)) {
-      touch = &touchCst9217;
-      gTouchAddr = TOUCH_ADDR_CST9217;
-      gTouchIsCst820 = false;
-    } else {
-      delay(80);
-    }
-  }
-  if (!touch) {
-    Serial.println("NowPlaying: touch not detected");
-    return;
-  }
-  if (gTouchIsCst820) {
-    touchCst820.disableAutoSleep();
-    touch->setMaxCoordinates(LCD_WIDTH, LCD_HEIGHT);
-    touch->setMirrorXY(TOUCH_CST820_MIRROR_X, TOUCH_CST820_MIRROR_Y);
-  } else {
-    pinMode(TP_RESET, OUTPUT);
-    digitalWrite(TP_RESET, LOW);
-    delay(10);
-    digitalWrite(TP_RESET, HIGH);
-    delay(50);
-    touch->setMaxCoordinates(LCD_WIDTH, LCD_HEIGHT);
-    touch->setMirrorXY(TOUCH_CST9217_MIRROR_X, TOUCH_CST9217_MIRROR_Y);
-  }
-  Serial.printf("NowPlaying: touch OK (0x%02X)\n", gTouchAddr);
+  pinMode(TP_RESET, OUTPUT);
+  pinMode(TP_INT, INPUT_PULLUP);
+  digitalWrite(TP_RESET, LOW);
+  delay(20);
+  digitalWrite(TP_RESET, HIGH);
+  delay(60);
+  cst820Inited = cst820DisableSleep();
 }
 
 static void pollTouch() {
   static uint32_t lastPoll = 0;
   static uint32_t lastTapMs = 0;
   static bool wasPressed = false;
-  static uint8_t nackStreak = 0;
-  if (!touch) return;
   uint32_t now = millis();
   if (now - lastPoll < 25) return;
   lastPoll = now;
 
-  int16_t x = 0, y = 0;
-  bool pressed = false;
-  Wire.beginTransmission(gTouchAddr);
-  if (Wire.endTransmission() != 0) {
-    if (!wasPressed || ++nackStreak < 3) return;
-    nackStreak = 0;
-    pressed = false;
-  } else {
-    nackStreak = 0;
-    pressed = touch->getPoint(&x, &y, 1) > 0;
+  uint8_t buf[6] = {0};
+  Wire.beginTransmission(TOUCH_ADDR_CST820);
+  Wire.write(0x01);  // CST820_REG_GESTURE
+  if (Wire.endTransmission(false) != 0) {
+    wasPressed = false;
+    return;
+  }
+  if (Wire.requestFrom((uint8_t)TOUCH_ADDR_CST820, (uint8_t)6) != 6) {
+    wasPressed = false;
+    return;
+  }
+  for (int i = 0; i < 6; i++) buf[i] = Wire.read();
+
+  if (!cst820Inited) {
+    cst820Inited = cst820DisableSleep();
   }
 
+  uint8_t fingers = buf[1];
+  bool pressed = (fingers > 0);
   if (pressed && !wasPressed && (now - lastTapMs >= 300)) {
-    int minY = playing ? 330 : 365;
+    int x = ((buf[2] & 0x0F) << 8) | buf[3];
+    int y = ((buf[4] & 0x0F) << 8) | buf[5];
+    if (x >= LCD_WIDTH) x = LCD_WIDTH - 1;
+    if (y >= LCD_HEIGHT) y = LCD_HEIGHT - 1;
+
+    int minY = playing ? 310 : 350;
     if (y >= minY) {
       lastTapMs = now;
       if (x < 185) {
@@ -649,6 +635,7 @@ void setup() {
   }
 
   Wire.begin(IIC_SDA, IIC_SCL);
+  Wire.setClock(100000);
   Wire.setTimeOut(50);
   XPowersPMU pmu;
   if (pmu.begin(Wire, AXP2101_SLAVE_ADDRESS, IIC_SDA, IIC_SCL)) {

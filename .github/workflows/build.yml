@@ -21,7 +21,7 @@ jobs:
           arduino-cli config init --additional-urls https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
           arduino-cli core update-index
           arduino-cli core install esp32:esp32@3.3.10
-          arduino-cli lib install "GFX Library for Arduino" U8g2 XPowersLib SensorLib
+          arduino-cli lib install "GFX Library for Arduino" U8g2 XPowersLib
       - name: Compile
         run: |
           FQBN="esp32:esp32:esp32s3:USBMode=hwcdc,CDCOnBoot=cdc,FlashSize=16M,PSRAM=opi,PartitionScheme=huge_app"
