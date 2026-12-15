@@ -127,9 +127,11 @@ static void bootPattern() {
 }
 
 void setup() {
+  // En ESP32-S3 HWCDC, setRxBufferSize DEBE llamarse ANTES de Serial.begin(),
+  // si no el bufer RX queda en 256 bytes y se pierden datos al recibir la portada.
+  Serial.setRxBufferSize(32768);
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);
-  Serial.setRxBufferSize(16384);
   // El OLED cuelga del rail BLDO1 (3,3 V) del PMU AXP2101: si no se enciende
   // ANTES de iniciar el panel, la pantalla se queda negra (igual que TamaPoke).
   Wire.begin(IIC_SDA, IIC_SCL);
@@ -173,18 +175,39 @@ void loop() {
     String artist = nl < 0 ? "" : s.substring(nl + 1);
     drawText(title, artist);
     gfx->flush();
+    Serial.write(0x06);
   } else if (type == 2 && len == (uint32_t)ART * ART * 2) {
     for (int y = 0; y < ART; y++) {
       if (!readN((uint8_t *)rowBuf, ART * 2)) return;
       gfx->draw16bitRGBBitmap(ART_X, ART_Y + y, rowBuf, ART, 1);
     }
     gfx->flush();
+    Serial.write(0x06);
+  } else if (type == 6 && len >= 4) {
+    // Franja de portada: uint16 y, uint16 h, seguido de ART * h * 2 bytes RGB565
+    uint8_t sh[4];
+    if (!readN(sh, 4)) return;
+    uint16_t sy = sh[0] | (sh[1] << 8);
+    uint16_t shh = sh[2] | (sh[3] << 8);
+    if (len == 4 + (uint32_t)ART * shh * 2 && sy + shh <= ART) {
+      for (uint16_t i = 0; i < shh; i++) {
+        if (!readN((uint8_t *)rowBuf, ART * 2)) return;
+        gfx->draw16bitRGBBitmap(ART_X, ART_Y + sy + i, rowBuf, ART, 1);
+      }
+      if (sy + shh >= ART) gfx->flush();
+      Serial.write(0x06);
+    } else {
+      uint32_t rem = len - 4;
+      uint8_t d;
+      while (rem-- && readN(&d, 1)) {}
+    }
   } else if (type == 4 && len < 1024) {
     static char u[1025];
     if (!readN((uint8_t *)u, len)) return;
     u[len] = 0;
     usageTxt = String(u);
     if (!playing) { usageScreen(); }
+    Serial.write(0x06);
   } else if (type == 5 && len == 1) {
     uint8_t st;
     if (!readN(&st, 1)) return;
@@ -192,11 +215,16 @@ void loop() {
     if (now != playing) {
       playing = now;
       gfx->fillScreen(RGB565_BLACK);
-      if (!playing) { usageScreen(); }  // al volver la musica, el PC reenvia portada y texto
+      if (!playing) { usageScreen(); }
+      else { gfx->flush(); }
     }
-  } else if (type == 3) {
+    Serial.write(0x06);
+  } else if (type == 3 && len == 0) {
     gfx->fillRect(ART_X, ART_Y, ART, ART, 0x2104);
     gfx->flush();
+    Serial.write(0x06);
+  } else if (type == 7 && len == 0) {
+    Serial.write(0x06);
   } else {
     // desconocido: descartar
     uint8_t d;

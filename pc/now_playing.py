@@ -94,31 +94,46 @@ async def read_thumb(ref):
     return bytes(memoryview(buf))
 
 
-def find_esp32_port() -> str | None:
+def candidate_ports():
     ports = list(list_ports.comports())
     esp = [p for p in ports if p.vid == ESPRESSIF_VID]
-    if esp:
-        return esp[0].device
     bridges = [
         p for p in ports
-        if p.vid in BRIDGE_VIDS
-        or any(k in (p.description or "").upper() for k in ("ESP32", "JTAG", "CH340", "CP210"))
+        if p not in esp and (
+            p.vid in BRIDGE_VIDS
+            or any(k in (p.description or "").upper() for k in ("ESP32", "JTAG", "CH340", "CP210"))
+        )
     ]
-    if bridges:
-        return bridges[0].device
-    return None
+    return esp + bridges
 
 
 def open_serial(port: str) -> serial.Serial:
     ser = serial.Serial()
     ser.port = port
     ser.baudrate = 115200
-    ser.timeout = 1
+    ser.timeout = 0.25
     ser.write_timeout = 10
-    ser.dtr = False
+    ser.dtr = True
     ser.rts = False
     ser.open()
     return ser
+
+
+def send_packet(ser: serial.Serial, kind: int, payload: bytes) -> bool:
+    ser.reset_input_buffer()
+    ser.write(packet(kind, payload))
+    ser.flush()
+    ack = ser.read(1)
+    return ack == b"\x06"
+
+
+def send_art(ser: serial.Serial, rgb565: bytes):
+    strip = 10
+    row_bytes = ART * 2
+    for y in range(0, ART, strip):
+        h = min(strip, ART - y)
+        chunk = rgb565[y * row_bytes : (y + h) * row_bytes]
+        send_packet(ser, 6, struct.pack("<HH", y, h) + chunk)
 
 
 async def run_session(ser: serial.Serial, mgr):
@@ -130,56 +145,88 @@ async def run_session(ser: serial.Serial, mgr):
             next_usage = time.time() + USAGE_EVERY
             usage = await asyncio.to_thread(read_usage)
             if usage:
-                ser.write(packet(4, usage.encode("utf-8")))
+                send_packet(ser, 4, usage.encode("utf-8"))
         s = mgr.get_current_session()
         # PlaybackStatus 4 = PLAYING
         is_playing = bool(s and s.get_playback_info().playback_status == 4)
         if is_playing != was_playing:
             was_playing = is_playing
-            ser.write(packet(5, bytes([1 if is_playing else 0])))
+            send_packet(ser, 5, bytes([1 if is_playing else 0]))
             last = None  # al volver a sonar, reenviar portada y texto
         if s and is_playing:
             p = await s.try_get_media_properties_async()
             key = (p.title, p.artist)
             if key != last:
                 last = key
+                print("Now playing:", p.title, "-", p.artist)
+                send_packet(ser, 1, f"{p.title}\n{p.artist}".encode("utf-8"))
                 try:
                     art = to_rgb565(await read_thumb(p.thumbnail))
-                    ser.write(packet(2, art))
+                    send_art(ser, art)
                 except Exception:
-                    ser.write(packet(3, b""))
-                ser.write(packet(1, f"{p.title}\n{p.artist}".encode("utf-8")))
-                print("Now playing:", p.title, "-", p.artist)
+                    send_packet(ser, 3, b"")
         await asyncio.sleep(1)
+
+
+def probe_port(port: str):
+    ser = open_serial(port)
+    for _ in range(3):
+        if send_packet(ser, 7, b""):
+            return ser
+    ser.close()
+    return None
 
 
 async def main(fixed_port: str | None):
     mgr = await Manager.request_async()
     waiting_printed = False
     while True:
-        port = fixed_port or find_esp32_port()
-        if not port:
+        ser = None
+        port = None
+        desc = "manual"
+        if fixed_port:
+            port = fixed_port
+            try:
+                ser = open_serial(port)
+                ok = send_packet(ser, 7, b"")
+                print(f"Connected to {port} (handshake {'OK' if ok else 'no ACK'})")
+            except serial.SerialException as e:
+                print(f"Cannot open {port}: {e}")
+                ser = None
+        else:
+            cands = candidate_ports()
+            for info in cands:
+                vid = f"{info.vid:04X}" if info.vid else "----"
+                pid = f"{info.pid:04X}" if info.pid else "----"
+                d = f"{info.description} VID={vid} PID={pid}"
+                try:
+                    s = probe_port(info.device)
+                    if s is not None:
+                        ser = s
+                        port = info.device
+                        desc = d
+                        print(f"Connected to {port} ({desc}) - handshake OK")
+                        break
+                except serial.SerialException:
+                    continue
+        if ser is None:
             if not waiting_printed:
-                print("Waiting for ESP32-S3... (plug in USB)")
+                print("Waiting for NowPlaying ESP32-S3... (plug in USB)")
                 waiting_printed = True
             await asyncio.sleep(2)
             continue
         waiting_printed = False
-        ser = None
         try:
-            ser = open_serial(port)
-            print(f"Connected to {port}")
             await run_session(ser, mgr)
         except serial.SerialException as e:
             print(f"Serial disconnected ({port}): {e}. Reconnecting...")
         except Exception as e:
             print("Error:", e)
         finally:
-            if ser is not None:
-                try:
-                    ser.close()
-                except Exception:
-                    pass
+            try:
+                ser.close()
+            except Exception:
+                pass
         await asyncio.sleep(2)
 
 
