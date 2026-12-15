@@ -10,3 +10,7 @@
 #define LCD_WIDTH 466
 #define LCD_HEIGHT 466
 #define LCD_ROTATION 0
+
+// I2C (PMU AXP2101 comparte bus con tactil y RTC)
+#define IIC_SDA 15
+#define IIC_SCL 14

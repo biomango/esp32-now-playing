@@ -14,6 +14,9 @@
 //   tipo 5: estado de musica, 1 byte: 1 = suena, 0 = no suena (entonces se ve la cuota)
 #include <Arduino_GFX_Library.h>
 #include <U8g2lib.h>  // solo se usan las fuentes u8g2_font_*
+#include <Wire.h>
+#define XPOWERS_CHIP_AXP2101
+#include <XPowersLib.h>
 #include "pin_config.h"
 
 #define ART 260
@@ -107,7 +110,17 @@ static void idleScreen() { usageScreen(); }
 void setup() {
   Serial.begin(115200);
   Serial.setRxBufferSize(16384);
-  panel->begin();
+  // El OLED cuelga del rail BLDO1 (3,3 V) del PMU AXP2101: si no se enciende
+  // ANTES de iniciar el panel, la pantalla se queda negra (igual que TamaPoke).
+  Wire.begin(IIC_SDA, IIC_SCL);
+  Wire.setTimeOut(50);
+  XPowersPMU pmu;
+  if (pmu.begin(Wire, AXP2101_SLAVE_ADDRESS, IIC_SDA, IIC_SCL)) {
+    pmu.setBLDO1Voltage(3300);
+    pmu.enableBLDO1();
+    delay(50);
+  }
+  if (!panel->begin(80000000)) panel->begin(40000000);
   panel->setUTF8Print(true);
   panel->setBrightness(200);
   idleScreen();
