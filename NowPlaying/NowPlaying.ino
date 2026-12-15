@@ -13,6 +13,7 @@
 //   tipo 4: uso de cuota IA, UTF-8, una linea por limite: "etiqueta|porcentaje_restante|reinicio"
 //   tipo 5: estado de musica, 1 byte: 1 = suena, 0 = no suena (entonces se ve la cuota)
 #include <Arduino_GFX_Library.h>
+#include <U8g2lib.h>  // solo se usan las fuentes u8g2_font_*
 #include "pin_config.h"
 
 #define ART 260
@@ -55,16 +56,16 @@ static void drawCentered(const String &s, int y, uint16_t color) {
 }
 
 static void drawText(const String &title, const String &artist) {
-  panel->fillRect(0, ART_Y + ART + 10, LCD_WIDTH, LCD_HEIGHT - (ART_Y + ART + 10), BLACK);
+  panel->fillRect(0, ART_Y + ART + 10, LCD_WIDTH, LCD_HEIGHT - (ART_Y + ART + 10), RGB565_BLACK);
   panel->setFont(u8g2_font_wqy16_t_gb2312);  // latin + chino (UTF-8)
   panel->setTextSize(1);
-  drawCentered(title.substring(0, 60), ART_Y + ART + 45, WHITE);
+  drawCentered(title.substring(0, 60), ART_Y + ART + 45, RGB565_WHITE);
   drawCentered(artist.substring(0, 60), ART_Y + ART + 80, 0xAD55);
 }
 
 // Pantalla de cuota IA (cuando no suena musica): hasta 5 filas con barra.
 static void usageScreen() {
-  panel->fillScreen(BLACK);
+  panel->fillScreen(RGB565_BLACK);
   panel->setFont(u8g2_font_wqy16_t_gb2312);
   panel->setTextSize(1);
   drawCentered("AI Usage", 80, 0x7BEF);
@@ -85,7 +86,7 @@ static void usageScreen() {
     String reset = b < 0 ? "" : ln.substring(b + 1);
     pct = constrain(pct, 0, 100);
     uint16_t col = pct > 50 ? 0x07E0 : (pct > 20 ? 0xFFE0 : 0xF800);
-    panel->setTextColor(WHITE);
+    panel->setTextColor(RGB565_WHITE);
     panel->setCursor(90, y);
     panel->print(label.substring(0, 22));
     String ps = String(pct) + "%";
@@ -107,7 +108,7 @@ void setup() {
   Serial.begin(115200);
   Serial.setRxBufferSize(16384);
   panel->begin();
-  panel->enableUTF8Print();
+  panel->setUTF8Print(true);
   panel->setBrightness(200);
   idleScreen();
 }
@@ -149,7 +150,7 @@ void loop() {
     bool now = st != 0;
     if (now != playing) {
       playing = now;
-      panel->fillScreen(BLACK);
+      panel->fillScreen(RGB565_BLACK);
       if (!playing) usageScreen();  // al volver la musica, el PC reenvia portada y texto
     }
   } else if (type == 3) {

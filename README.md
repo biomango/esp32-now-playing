@@ -26,7 +26,7 @@ Everything is built by GitHub Actions and published on the
 ## Building locally
 
 - Firmware: Arduino IDE/arduino-cli, board `ESP32S3 Dev Module`, USB CDC On Boot
-  enabled, PSRAM OPI, library "GFX Library for Arduino". Sketch: `NowPlaying/`.
+  enabled, PSRAM OPI, libraries "GFX Library for Arduino" and U8g2. Sketch: `NowPlaying/`.
 - PC app: `pip install -r pc/requirements.txt && python pc/now_playing.py COM5`
 
 ## Protocol (USB serial)
