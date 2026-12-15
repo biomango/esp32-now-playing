@@ -14,17 +14,18 @@ import sys
 import numpy as np
 import serial
 from serial.tools import list_ports
-from PIL import Image
+from PIL import Image, ImageOps
 from io import BytesIO
 from winsdk.windows.media.control import (
     GlobalSystemMediaTransportControlsSessionManager as Manager,
 )
 from winsdk.windows.storage.streams import Buffer, InputStreamOptions
 
-ART = 260
+ART = 466
 USAGE_EVERY = 60  # segundos entre consultas de `agy usage`
 ESPRESSIF_VID = 0x303A
 BRIDGE_VIDS = {0x10C4, 0x1A86, 0x0403}  # CP210x, CH340/CH343, FTDI
+_agy_warned = False
 
 
 def _walk(o, out):
@@ -57,10 +58,17 @@ def _walk(o, out):
 
 
 def read_usage():
+    global _agy_warned
     exe = shutil.which("agy")
     if not exe:
+        if not _agy_warned:
+            print("AI usage: 'agy' CLI not found on PATH. Install Antigravity CLI and run 'agy' to sign in.")
+            _agy_warned = True
         return None
     r = subprocess.run([exe, "usage", "--json"], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        print("agy usage failed:", (r.stderr or r.stdout)[:200].strip())
+        return None
     try:
         data = json.loads(r.stdout)
     except json.JSONDecodeError:
@@ -79,7 +87,8 @@ def packet(kind: int, payload: bytes) -> bytes:
 
 
 def to_rgb565(data: bytes) -> bytes:
-    img = Image.open(BytesIO(data)).convert("RGB").resize((ART, ART), Image.LANCZOS)
+    # Center-crop 16:9 thumbnails into a clean 466x466 square for the round screen
+    img = ImageOps.fit(Image.open(BytesIO(data)).convert("RGB"), (ART, ART), Image.LANCZOS)
     a = np.asarray(img, dtype=np.uint16)
     v = ((a[..., 0] >> 3) << 11) | ((a[..., 1] >> 2) << 5) | (a[..., 2] >> 3)
     return v.astype("<u2").tobytes()
@@ -111,7 +120,7 @@ def open_serial(port: str) -> serial.Serial:
     ser = serial.Serial()
     ser.port = port
     ser.baudrate = 115200
-    ser.timeout = 0.25
+    ser.timeout = 0.5
     ser.write_timeout = 10
     ser.dtr = True
     ser.rts = False
@@ -128,7 +137,7 @@ def send_packet(ser: serial.Serial, kind: int, payload: bytes) -> bool:
 
 
 def send_art(ser: serial.Serial, rgb565: bytes):
-    strip = 10
+    strip = 16
     row_bytes = ART * 2
     for y in range(0, ART, strip):
         h = min(strip, ART - y)

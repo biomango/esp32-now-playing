@@ -12,6 +12,7 @@
 //   tipo 3: borrar portada (no hay caratula)
 //   tipo 4: uso de cuota IA, UTF-8, una linea por limite: "etiqueta|porcentaje_restante|reinicio"
 //   tipo 5: estado de musica, 1 byte: 1 = suena, 0 = no suena (entonces se ve la cuota)
+#include <math.h>
 #include <Arduino_GFX_Library.h>
 #include <U8g2lib.h>  // solo se usan las fuentes u8g2_font_*
 #include <Wire.h>
@@ -19,9 +20,11 @@
 #include <XPowersLib.h>
 #include "pin_config.h"
 
-#define ART 260
-#define ART_X (((LCD_WIDTH - ART) / 2) & ~1)
-#define ART_Y 40
+#define ART 466
+#define CENTER 233
+#define RADIUS 233
+#define BAND_Y0 316
+#define BAND_Y1 404
 
 Arduino_DataBus *bus = new Arduino_ESP32QSPI(
   LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3);
@@ -30,9 +33,14 @@ Arduino_CO5300 *panel = new Arduino_CO5300(
 
 Arduino_Canvas *gfx = new Arduino_Canvas(LCD_WIDTH, LCD_HEIGHT, panel);
 
-static uint16_t rowBuf[ART];
+static uint16_t *artBuf = nullptr;
+static bool hasArt = false;
 static bool playing = false;
+static String curTitle;
+static String curArtist;
 static String usageTxt;  // ultimo informe de cuota recibido
+static float angleDeg = 0.0f;
+static uint32_t lastRotMs = 0;
 
 // Lee exactamente n bytes (con timeout); false si se corta.
 static bool readN(uint8_t *dst, size_t n) {
@@ -55,17 +63,79 @@ static void drawCentered(const String &s, int y, uint16_t color) {
   gfx->setTextColor(color);
   gfx->getTextBounds(s.c_str(), 0, 0, &x1, &y1, &w, &h);
   int x = (LCD_WIDTH - (int)w) / 2;
-  if (x < 40) x = 40;  // pantalla redonda: no pegar al borde
+  if (x < 56) x = 56;  // pantalla redonda: no pegar al borde
   gfx->setCursor(x, y);
   gfx->print(s);
 }
 
-static void drawText(const String &title, const String &artist) {
-  gfx->fillRect(0, ART_Y + ART + 10, LCD_WIDTH, LCD_HEIGHT - (ART_Y + ART + 10), RGB565_BLACK);
+static void drawTitleOverlay() {
   gfx->setFont(u8g2_font_wqy16_t_gb2312);  // latin + chino (UTF-8)
   gfx->setTextSize(1);
-  drawCentered(title.substring(0, 60), ART_Y + ART + 45, RGB565_WHITE);
-  drawCentered(artist.substring(0, 60), ART_Y + ART + 80, 0xAD55);
+  drawCentered(curTitle.substring(0, 40), 354, RGB565_WHITE);
+  drawCentered(curArtist.substring(0, 40), 386, 0xCE79);
+}
+
+// Dibuja la portada 466x466 rotada en el framebuffer circular con franja oscura para el texto.
+static void renderMusicFrame() {
+  uint16_t *fb = gfx->getFramebuffer();
+  if (!fb) return;
+
+  if (!hasArt || !artBuf) {
+    gfx->fillScreen(RGB565_BLACK);
+    drawTitleOverlay();
+    gfx->flush();
+    return;
+  }
+
+  float rad = angleDeg * 0.0174532925f;
+  int32_t ca = (int32_t)(cosf(rad) * 65536.0f);
+  int32_t sa = (int32_t)(sinf(rad) * 65536.0f);
+  const int32_t cFixed = (CENTER << 16) + 32768;
+
+  for (int y = 0; y < ART; y++) {
+    int dy = y - CENTER;
+    int r2 = RADIUS * RADIUS - dy * dy;
+    uint16_t *row = fb + y * ART;
+    if (r2 <= 0) {
+      memset(row, 0, ART * sizeof(uint16_t));
+      continue;
+    }
+    int halfW = (int)sqrtf((float)r2);
+    int x0 = CENTER - halfW;
+    int x1 = CENTER + halfW;
+    if (x0 < 0) x0 = 0;
+    if (x1 >= ART) x1 = ART - 1;
+
+    if (x0 > 0) memset(row, 0, x0 * sizeof(uint16_t));
+    if (x1 + 1 < ART) memset(row + x1 + 1, 0, (ART - 1 - x1) * sizeof(uint16_t));
+
+    int dx0 = x0 - CENTER;
+    int32_t u = cFixed + dx0 * ca - dy * sa;
+    int32_t v = cFixed + dx0 * sa + dy * ca;
+    bool inBand = (y >= BAND_Y0 && y < BAND_Y1);
+
+    for (int x = x0; x <= x1; x++) {
+      int sx = u >> 16;
+      int sy = v >> 16;
+      uint16_t px = ((unsigned)sx < ART && (unsigned)sy < ART)
+                    ? artBuf[sy * ART + sx]
+                    : 0;
+      if (inBand) {
+        // Oscurece al 25% para que el titulo blanco se lea bien sobre portadas claras
+        px = (px >> 2) & 0x39E7;
+      }
+      row[x] = px;
+      u += ca;
+      v += sa;
+    }
+  }
+
+  // Centro estilo disco de vinilo
+  gfx->fillCircle(CENTER, CENTER, 14, RGB565_BLACK);
+  gfx->drawCircle(CENTER, CENTER, 15, 0x4208);
+
+  drawTitleOverlay();
+  gfx->flush();
 }
 
 // Pantalla de cuota IA (cuando no suena musica): hasta 5 filas con barra.
@@ -115,7 +185,7 @@ static void bootPattern() {
   for (uint16_t c : cols) {
     gfx->fillScreen(c);
     gfx->flush();
-    delay(350);
+    delay(250);
   }
   gfx->fillScreen(RGB565_BLACK);
   gfx->fillRect(90, 90, 24, 24, RGB565_RED);      // arriba-izq
@@ -123,7 +193,7 @@ static void bootPattern() {
   gfx->fillRect(90, 352, 24, 24, RGB565_BLUE);    // abajo-izq
   gfx->fillRect(352, 352, 24, 24, RGB565_YELLOW); // abajo-der
   gfx->flush();
-  delay(800);
+  delay(500);
 }
 
 void setup() {
@@ -132,6 +202,9 @@ void setup() {
   Serial.setRxBufferSize(32768);
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);
+
+  artBuf = (uint16_t *)ps_malloc((size_t)ART * ART * sizeof(uint16_t));
+
   // El OLED cuelga del rail BLDO1 (3,3 V) del PMU AXP2101: si no se enciende
   // ANTES de iniciar el panel, la pantalla se queda negra (igual que TamaPoke).
   Wire.begin(IIC_SDA, IIC_SCL);
@@ -155,79 +228,85 @@ void setup() {
 }
 
 void loop() {
-  // sincronizar con la cabecera 0xAA 0x55
-  if (Serial.available() < 1) return;
-  if (Serial.read() != 0xAA) return;
-  uint8_t b;
-  if (!readN(&b, 1) || b != 0x55) return;
-  uint8_t hdr[5];
-  if (!readN(hdr, 5)) return;
-  uint8_t type = hdr[0];
-  uint32_t len = hdr[1] | (hdr[2] << 8) | (hdr[3] << 16) | ((uint32_t)hdr[4] << 24);
+  // Procesar paquetes entrantes con prioridad
+  if (Serial.available() >= 1) {
+    if (Serial.read() != 0xAA) return;
+    uint8_t b;
+    if (!readN(&b, 1) || b != 0x55) return;
+    uint8_t hdr[5];
+    if (!readN(hdr, 5)) return;
+    uint8_t type = hdr[0];
+    uint32_t len = hdr[1] | (hdr[2] << 8) | (hdr[3] << 16) | ((uint32_t)hdr[4] << 24);
 
-  if (type == 1 && len < 1024) {
-    static char txt[1025];
-    if (!readN((uint8_t *)txt, len)) return;
-    txt[len] = 0;
-    String s(txt);
-    int nl = s.indexOf('\n');
-    String title = nl < 0 ? s : s.substring(0, nl);
-    String artist = nl < 0 ? "" : s.substring(nl + 1);
-    drawText(title, artist);
-    gfx->flush();
-    Serial.write(0x06);
-  } else if (type == 2 && len == (uint32_t)ART * ART * 2) {
-    for (int y = 0; y < ART; y++) {
-      if (!readN((uint8_t *)rowBuf, ART * 2)) return;
-      gfx->draw16bitRGBBitmap(ART_X, ART_Y + y, rowBuf, ART, 1);
-    }
-    gfx->flush();
-    Serial.write(0x06);
-  } else if (type == 6 && len >= 4) {
-    // Franja de portada: uint16 y, uint16 h, seguido de ART * h * 2 bytes RGB565
-    uint8_t sh[4];
-    if (!readN(sh, 4)) return;
-    uint16_t sy = sh[0] | (sh[1] << 8);
-    uint16_t shh = sh[2] | (sh[3] << 8);
-    if (len == 4 + (uint32_t)ART * shh * 2 && sy + shh <= ART) {
-      for (uint16_t i = 0; i < shh; i++) {
-        if (!readN((uint8_t *)rowBuf, ART * 2)) return;
-        gfx->draw16bitRGBBitmap(ART_X, ART_Y + sy + i, rowBuf, ART, 1);
+    if (type == 1 && len < 1024) {
+      static char txt[1025];
+      if (!readN((uint8_t *)txt, len)) return;
+      txt[len] = 0;
+      String s(txt);
+      int nl = s.indexOf('\n');
+      curTitle = nl < 0 ? s : s.substring(0, nl);
+      curArtist = nl < 0 ? "" : s.substring(nl + 1);
+      if (playing) renderMusicFrame();
+      Serial.write(0x06);
+    } else if (type == 6 && len >= 4) {
+      // Franja de portada: uint16 y, uint16 h, seguido de ART * h * 2 bytes RGB565
+      uint8_t sh[4];
+      if (!readN(sh, 4)) return;
+      uint16_t sy = sh[0] | (sh[1] << 8);
+      uint16_t shh = sh[2] | (sh[3] << 8);
+      if (artBuf && len == 4 + (uint32_t)ART * shh * 2 && sy + shh <= ART) {
+        if (sy == 0) hasArt = false;
+        if (!readN((uint8_t *)(artBuf + (size_t)sy * ART), (size_t)ART * shh * 2)) return;
+        if (sy + shh >= ART) {
+          hasArt = true;
+          angleDeg = 0.0f;
+          lastRotMs = millis();
+          if (playing) renderMusicFrame();
+        }
+        Serial.write(0x06);
+      } else {
+        uint32_t rem = len - 4;
+        uint8_t d;
+        while (rem-- && readN(&d, 1)) {}
       }
-      if (sy + shh >= ART) gfx->flush();
+    } else if (type == 4 && len < 1024) {
+      static char u[1025];
+      if (!readN((uint8_t *)u, len)) return;
+      u[len] = 0;
+      usageTxt = String(u);
+      if (!playing) usageScreen();
+      Serial.write(0x06);
+    } else if (type == 5 && len == 1) {
+      uint8_t st;
+      if (!readN(&st, 1)) return;
+      bool now = st != 0;
+      if (now != playing) {
+        playing = now;
+        if (!playing) {
+          usageScreen();
+        } else {
+          renderMusicFrame();
+        }
+      }
+      Serial.write(0x06);
+    } else if (type == 3 && len == 0) {
+      hasArt = false;
+      if (playing) renderMusicFrame();
+      Serial.write(0x06);
+    } else if (type == 7 && len == 0) {
       Serial.write(0x06);
     } else {
-      uint32_t rem = len - 4;
       uint8_t d;
-      while (rem-- && readN(&d, 1)) {}
+      while (len-- && readN(&d, 1)) {}
     }
-  } else if (type == 4 && len < 1024) {
-    static char u[1025];
-    if (!readN((uint8_t *)u, len)) return;
-    u[len] = 0;
-    usageTxt = String(u);
-    if (!playing) { usageScreen(); }
-    Serial.write(0x06);
-  } else if (type == 5 && len == 1) {
-    uint8_t st;
-    if (!readN(&st, 1)) return;
-    bool now = st != 0;
-    if (now != playing) {
-      playing = now;
-      gfx->fillScreen(RGB565_BLACK);
-      if (!playing) { usageScreen(); }
-      else { gfx->flush(); }
-    }
-    Serial.write(0x06);
-  } else if (type == 3 && len == 0) {
-    gfx->fillRect(ART_X, ART_Y, ART, ART, 0x2104);
-    gfx->flush();
-    Serial.write(0x06);
-  } else if (type == 7 && len == 0) {
-    Serial.write(0x06);
-  } else {
-    // desconocido: descartar
-    uint8_t d;
-    while (len-- && readN(&d, 1)) {}
+    return;
+  }
+
+  // Rotacion suave tipo disco de vinilo mientras suena musica
+  if (playing && hasArt && (millis() - lastRotMs >= 80)) {
+    lastRotMs = millis();
+    angleDeg += 2.0f;
+    if (angleDeg >= 360.0f) angleDeg -= 360.0f;
+    renderMusicFrame();
   }
 }
