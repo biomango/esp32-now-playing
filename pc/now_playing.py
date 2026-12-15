@@ -4,7 +4,9 @@ pip install pyserial pillow numpy winsdk
 python now_playing.py COM5
 """
 import asyncio
+from datetime import datetime, timezone
 import json
+import os
 import shutil
 import subprocess
 import time
@@ -28,41 +30,62 @@ BRIDGE_VIDS = {0x10C4, 0x1A86, 0x0403}  # CP210x, CH340/CH343, FTDI
 _agy_warned = False
 
 
-def _walk(o, out):
-    """Recorre el JSON de `agy usage --json` buscando limites de cuota.
+def find_agy() -> str | None:
+    exe = shutil.which("agy")
+    if exe:
+        return exe
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        cand = os.path.join(local, "agy", "bin", "agy.exe")
+        if os.path.isfile(cand):
+            return cand
+    return None
 
-    El esquema exacto no esta documentado, asi que se buscan claves por
-    nombre: etiqueta (model/group/name), restante (remaining/left) y reinicio
-    (reset). Si no encuentra nada, imprime el JSON crudo para ajustar aqui.
-    """
-    if isinstance(o, list):
-        for i in o:
-            _walk(i, out)
-    elif isinstance(o, dict):
-        low = {k.lower(): v for k, v in o.items()}
-        label = next((low[k] for k in ("model_group", "group", "model", "name", "label") if k in low), None)
-        rem = next((low[k] for k in low if "remain" in k or "left" in k), None)
-        reset = next((low[k] for k in low if "reset" in k), "")
-        limit = next((low[k] for k in ("limit", "window", "period", "type") if k in low), "")
-        if label is not None and isinstance(rem, (int, float, str)):
-            try:
-                pct = float(str(rem).strip("% "))
-                if pct <= 1.0 and isinstance(rem, float):
-                    pct *= 100  # fraccion 0..1
-                out.append((f"{label} {limit}".strip(), int(pct), str(reset)))
-                return
-            except ValueError:
-                pass
-        for v in o.values():
-            _walk(v, out)
+
+def _fmt_reset(iso_str: str) -> str:
+    if not iso_str:
+        return ""
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        secs = int((dt - datetime.now(timezone.utc)).total_seconds())
+        if secs <= 0:
+            return "Resetting soon"
+        days, rem = divmod(secs, 86400)
+        hrs, rem = divmod(rem, 3600)
+        mins = rem // 60
+        if days > 0:
+            return f"Resets in {days}d {hrs}h"
+        if hrs > 0:
+            return f"Resets in {hrs}h {mins}m"
+        return f"Resets in {mins}m"
+    except Exception:
+        return iso_str
+
+
+def parse_usage_json(data: dict) -> list[tuple[str, int, str]]:
+    rows = []
+    groups = data.get("command", {}).get("data", {}).get("groups")
+    if isinstance(groups, list):
+        for g in groups:
+            gname = str(g.get("name", "")).strip()
+            gname = gname.replace(" Models", "").replace(" models", "").replace(" and ", "/")
+            for b in g.get("buckets", []):
+                win = str(b.get("window", "")).strip()
+                win_lbl = "5h" if win == "5h" else ("Weekly" if win == "weekly" else win)
+                frac = b.get("remaining_fraction")
+                if isinstance(frac, (int, float)):
+                    pct = max(0, min(100, round(frac * 100)))
+                    reset = _fmt_reset(str(b.get("reset_time", "")))
+                    rows.append((f"{gname} ({win_lbl})".strip(), pct, reset))
+    return rows
 
 
 def read_usage():
     global _agy_warned
-    exe = shutil.which("agy")
+    exe = find_agy()
     if not exe:
         if not _agy_warned:
-            print("AI usage: 'agy' CLI not found on PATH. Install Antigravity CLI and run 'agy' to sign in.")
+            print("AI usage: 'agy' CLI not found. Install Antigravity CLI and run 'agy' to sign in.")
             _agy_warned = True
         return None
     r = subprocess.run([exe, "usage", "--json"], capture_output=True, text=True, timeout=60)
@@ -74,8 +97,7 @@ def read_usage():
     except json.JSONDecodeError:
         print("agy usage: salida no JSON:", r.stdout[:200])
         return None
-    rows = []
-    _walk(data, rows)
+    rows = parse_usage_json(data)
     if not rows:
         print("agy usage: esquema no reconocido, JSON crudo:", r.stdout[:500])
         return None
