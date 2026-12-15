@@ -22,7 +22,7 @@
 
 #define ART 466
 #define CENTER 233
-#define RADIUS 233
+#define RADIUS 231
 #define BAND_Y0 316
 #define BAND_Y1 404
 
@@ -34,6 +34,7 @@ Arduino_CO5300 *panel = new Arduino_CO5300(
 Arduino_Canvas *gfx = new Arduino_Canvas(LCD_WIDTH, LCD_HEIGHT, panel);
 
 static uint16_t *artBuf = nullptr;
+static int16_t circleX0[ART], circleX1[ART];
 static bool hasArt = false;
 static bool playing = false;
 static String curTitle;
@@ -41,6 +42,55 @@ static String curArtist;
 static String usageTxt;  // ultimo informe de cuota recibido
 static float angleDeg = 0.0f;
 static uint32_t lastRotMs = 0;
+
+// Worker en Core 0 para rotar la mitad superior en paralelo con Core 1
+static SemaphoreHandle_t semStart = nullptr;
+static SemaphoreHandle_t semDone = nullptr;
+static uint16_t *volatile gFb = nullptr;
+static volatile int32_t gCa = 65536, gSa = 0;
+
+static void renderHalf(uint16_t *fb, int yStart, int yEnd, int32_t ca, int32_t sa) {
+  const int32_t cFixed = (CENTER << 16) + 32768;
+  // Bloques 16x16 para aprovechar la cache L1 al leer artBuf en PSRAM
+  for (int ty = yStart; ty < yEnd; ty += 16) {
+    int tyEnd = min(ty + 16, yEnd);
+    for (int tx = 0; tx < ART; tx += 16) {
+      int txEnd = min(tx + 16, ART);
+      for (int y = ty; y < tyEnd; y++) {
+        int x0 = max(tx, (int)circleX0[y]);
+        int x1 = min(txEnd - 1, (int)circleX1[y]);
+        if (x0 > x1) continue;
+        uint16_t *row = fb + y * ART;
+        int dy = y - CENTER;
+        int dx0 = x0 - CENTER;
+        int32_t u = cFixed + dx0 * ca - dy * sa;
+        int32_t v = cFixed + dx0 * sa + dy * ca;
+        if (y >= BAND_Y0 && y < BAND_Y1) {
+          for (int x = x0; x <= x1; x++) {
+            uint16_t px = artBuf[(v >> 16) * ART + (u >> 16)];
+            row[x] = (px >> 2) & 0x39E7;
+            u += ca;
+            v += sa;
+          }
+        } else {
+          for (int x = x0; x <= x1; x++) {
+            row[x] = artBuf[(v >> 16) * ART + (u >> 16)];
+            u += ca;
+            v += sa;
+          }
+        }
+      }
+    }
+  }
+}
+
+static void rotWorker(void *) {
+  for (;;) {
+    xSemaphoreTake(semStart, portMAX_DELAY);
+    renderHalf(gFb, 0, CENTER, gCa, gSa);
+    xSemaphoreGive(semDone);
+  }
+}
 
 // Lee exactamente n bytes (con timeout); false si se corta.
 static bool readN(uint8_t *dst, size_t n) {
@@ -90,44 +140,16 @@ static void renderMusicFrame() {
   float rad = angleDeg * 0.0174532925f;
   int32_t ca = (int32_t)(cosf(rad) * 65536.0f);
   int32_t sa = (int32_t)(sinf(rad) * 65536.0f);
-  const int32_t cFixed = (CENTER << 16) + 32768;
 
-  for (int y = 0; y < ART; y++) {
-    int dy = y - CENTER;
-    int r2 = RADIUS * RADIUS - dy * dy;
-    uint16_t *row = fb + y * ART;
-    if (r2 <= 0) {
-      memset(row, 0, ART * sizeof(uint16_t));
-      continue;
-    }
-    int halfW = (int)sqrtf((float)r2);
-    int x0 = CENTER - halfW;
-    int x1 = CENTER + halfW;
-    if (x0 < 0) x0 = 0;
-    if (x1 >= ART) x1 = ART - 1;
-
-    if (x0 > 0) memset(row, 0, x0 * sizeof(uint16_t));
-    if (x1 + 1 < ART) memset(row + x1 + 1, 0, (ART - 1 - x1) * sizeof(uint16_t));
-
-    int dx0 = x0 - CENTER;
-    int32_t u = cFixed + dx0 * ca - dy * sa;
-    int32_t v = cFixed + dx0 * sa + dy * ca;
-    bool inBand = (y >= BAND_Y0 && y < BAND_Y1);
-
-    for (int x = x0; x <= x1; x++) {
-      int sx = u >> 16;
-      int sy = v >> 16;
-      uint16_t px = ((unsigned)sx < ART && (unsigned)sy < ART)
-                    ? artBuf[sy * ART + sx]
-                    : 0;
-      if (inBand) {
-        // Oscurece al 25% para que el titulo blanco se lea bien sobre portadas claras
-        px = (px >> 2) & 0x39E7;
-      }
-      row[x] = px;
-      u += ca;
-      v += sa;
-    }
+  if (semStart && semDone) {
+    gFb = fb;
+    gCa = ca;
+    gSa = sa;
+    xSemaphoreGive(semStart);
+    renderHalf(fb, CENTER, ART, ca, sa);
+    xSemaphoreTake(semDone, portMAX_DELAY);
+  } else {
+    renderHalf(fb, 0, ART, ca, sa);
   }
 
   // Centro estilo disco de vinilo
@@ -204,6 +226,23 @@ void setup() {
   Serial.setTxTimeoutMs(0);
 
   artBuf = (uint16_t *)ps_malloc((size_t)ART * ART * sizeof(uint16_t));
+  for (int y = 0; y < ART; y++) {
+    int dy = y - CENTER;
+    int r2 = RADIUS * RADIUS - dy * dy;
+    if (r2 <= 0) {
+      circleX0[y] = ART;
+      circleX1[y] = -1;
+    } else {
+      int hw = (int)sqrtf((float)r2);
+      circleX0[y] = max(0, CENTER - hw);
+      circleX1[y] = min(ART - 1, CENTER + hw);
+    }
+  }
+  semStart = xSemaphoreCreateBinary();
+  semDone = xSemaphoreCreateBinary();
+  if (semStart && semDone) {
+    xTaskCreatePinnedToCore(rotWorker, "rot", 2048, nullptr, 1, nullptr, 0);
+  }
 
   // El OLED cuelga del rail BLDO1 (3,3 V) del PMU AXP2101: si no se enciende
   // ANTES de iniciar el panel, la pantalla se queda negra (igual que TamaPoke).
@@ -261,6 +300,7 @@ void loop() {
           hasArt = true;
           angleDeg = 0.0f;
           lastRotMs = millis();
+          gfx->fillScreen(RGB565_BLACK);
           if (playing) renderMusicFrame();
         }
         Serial.write(0x06);
@@ -285,6 +325,8 @@ void loop() {
         if (!playing) {
           usageScreen();
         } else {
+          gfx->fillScreen(RGB565_BLACK);
+          lastRotMs = millis();
           renderMusicFrame();
         }
       }
@@ -302,11 +344,16 @@ void loop() {
     return;
   }
 
-  // Rotacion suave tipo disco de vinilo mientras suena musica
-  if (playing && hasArt && (millis() - lastRotMs >= 80)) {
-    lastRotMs = millis();
-    angleDeg += 2.0f;
-    if (angleDeg >= 360.0f) angleDeg -= 360.0f;
-    renderMusicFrame();
+  // Rotacion fluida a velocidad angular constante (~18 deg/s) sin pausa artificial
+  if (playing && hasArt) {
+    uint32_t now = millis();
+    uint32_t dt = now - lastRotMs;
+    if (dt >= 16) {
+      if (dt > 200) dt = 200;
+      lastRotMs = now;
+      angleDeg += dt * 0.018f;
+      if (angleDeg >= 360.0f) angleDeg -= 360.0f;
+      renderMusicFrame();
+    }
   }
 }
