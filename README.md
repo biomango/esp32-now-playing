@@ -18,16 +18,18 @@ Everything is built by GitHub Actions and published on the
    browser tool <https://espressif.github.io/esptool-js/>: connect, set address
    `0x0`, pick `NowPlaying-firmware.bin`, Program. Or:
    `esptool.py --chip esp32s3 write_flash 0x0 NowPlaying-firmware.bin`
-2. **Run the PC app** with the board's serial port:
-   `NowPlayingPC.exe COM5`
+2. **Run the PC app**: double-click `NowPlayingPC.exe` (auto-detects the
+   ESP32-S3 port and reconnects automatically). You can still pass a port
+   manually if needed: `NowPlayingPC.exe COM5`.
 3. For the quota screen, install the Antigravity CLI (v1.5.22+, `agy` on PATH)
    and sign in once.
 
 ## Building locally
 
-- Firmware: Arduino IDE/arduino-cli, board `ESP32S3 Dev Module`, USB CDC On Boot
-  enabled, PSRAM OPI, libraries "GFX Library for Arduino" , U8g2 and XPowersLib. Sketch: `NowPlaying/`.
-- PC app: `pip install -r pc/requirements.txt && python pc/now_playing.py COM5`
+- Firmware: Arduino IDE/arduino-cli, board `ESP32S3 Dev Module`, USB Mode
+  `Hardware CDC and JTAG`, USB CDC On Boot enabled, PSRAM OPI, libraries
+  "GFX Library for Arduino", U8g2 and XPowersLib. Sketch: `NowPlaying/`.
+- PC app: `pip install -r pc/requirements.txt && python pc/now_playing.py`
 
 ## Protocol (USB serial)
 

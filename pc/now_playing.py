@@ -13,6 +13,7 @@ import sys
 
 import numpy as np
 import serial
+from serial.tools import list_ports
 from PIL import Image
 from io import BytesIO
 from winsdk.windows.media.control import (
@@ -22,6 +23,8 @@ from winsdk.windows.storage.streams import Buffer, InputStreamOptions
 
 ART = 260
 USAGE_EVERY = 60  # segundos entre consultas de `agy usage`
+ESPRESSIF_VID = 0x303A
+BRIDGE_VIDS = {0x10C4, 0x1A86, 0x0403}  # CP210x, CH340/CH343, FTDI
 
 
 def _walk(o, out):
@@ -91,47 +94,99 @@ async def read_thumb(ref):
     return bytes(memoryview(buf))
 
 
-async def main(port: str):
-    ser = serial.Serial(port, 115200, timeout=1, write_timeout=10)
-    mgr = await Manager.request_async()
+def find_esp32_port() -> str | None:
+    ports = list(list_ports.comports())
+    esp = [p for p in ports if p.vid == ESPRESSIF_VID]
+    if esp:
+        return esp[0].device
+    bridges = [
+        p for p in ports
+        if p.vid in BRIDGE_VIDS
+        or any(k in (p.description or "").upper() for k in ("ESP32", "JTAG", "CH340", "CP210"))
+    ]
+    if bridges:
+        return bridges[0].device
+    return None
+
+
+def open_serial(port: str) -> serial.Serial:
+    ser = serial.Serial()
+    ser.port = port
+    ser.baudrate = 115200
+    ser.timeout = 1
+    ser.write_timeout = 10
+    ser.dtr = False
+    ser.rts = False
+    ser.open()
+    return ser
+
+
+async def run_session(ser: serial.Serial, mgr):
     last = None
     was_playing = None
     next_usage = 0.0
     while True:
-        try:
-            if time.time() >= next_usage:
-                next_usage = time.time() + USAGE_EVERY
-                usage = await asyncio.to_thread(read_usage)
-                if usage:
-                    ser.write(packet(4, usage.encode("utf-8")))
-            s = mgr.get_current_session()
-            # PlaybackStatus 4 = PLAYING
-            is_playing = bool(s and s.get_playback_info().playback_status == 4)
-            if is_playing != was_playing:
-                was_playing = is_playing
-                ser.write(packet(5, bytes([1 if is_playing else 0])))
-                last = None  # al volver a sonar, reenviar portada y texto
-            if s and is_playing:
-                p = await s.try_get_media_properties_async()
-                key = (p.title, p.artist)
-                if key != last:
-                    last = key
-                    try:
-                        art = to_rgb565(await read_thumb(p.thumbnail))
-                        ser.write(packet(2, art))
-                    except Exception:
-                        ser.write(packet(3, b""))
-                    ser.write(packet(1, f"{p.title}\n{p.artist}".encode("utf-8")))
-                    print("Now playing:", p.title, "-", p.artist)
-        except serial.SerialException as e:
-            print("Serial error:", e)
-            return
-        except Exception as e:
-            print("Error:", e)
+        if time.time() >= next_usage:
+            next_usage = time.time() + USAGE_EVERY
+            usage = await asyncio.to_thread(read_usage)
+            if usage:
+                ser.write(packet(4, usage.encode("utf-8")))
+        s = mgr.get_current_session()
+        # PlaybackStatus 4 = PLAYING
+        is_playing = bool(s and s.get_playback_info().playback_status == 4)
+        if is_playing != was_playing:
+            was_playing = is_playing
+            ser.write(packet(5, bytes([1 if is_playing else 0])))
+            last = None  # al volver a sonar, reenviar portada y texto
+        if s and is_playing:
+            p = await s.try_get_media_properties_async()
+            key = (p.title, p.artist)
+            if key != last:
+                last = key
+                try:
+                    art = to_rgb565(await read_thumb(p.thumbnail))
+                    ser.write(packet(2, art))
+                except Exception:
+                    ser.write(packet(3, b""))
+                ser.write(packet(1, f"{p.title}\n{p.artist}".encode("utf-8")))
+                print("Now playing:", p.title, "-", p.artist)
         await asyncio.sleep(1)
 
 
+async def main(fixed_port: str | None):
+    mgr = await Manager.request_async()
+    waiting_printed = False
+    while True:
+        port = fixed_port or find_esp32_port()
+        if not port:
+            if not waiting_printed:
+                print("Waiting for ESP32-S3... (plug in USB)")
+                waiting_printed = True
+            await asyncio.sleep(2)
+            continue
+        waiting_printed = False
+        ser = None
+        try:
+            ser = open_serial(port)
+            print(f"Connected to {port}")
+            await run_session(ser, mgr)
+        except serial.SerialException as e:
+            print(f"Serial disconnected ({port}): {e}. Reconnecting...")
+        except Exception as e:
+            print("Error:", e)
+        finally:
+            if ser is not None:
+                try:
+                    ser.close()
+                except Exception:
+                    pass
+        await asyncio.sleep(2)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit("uso: python now_playing.py COMx")
-    asyncio.run(main(sys.argv[1]))
+    fixed = sys.argv[1] if len(sys.argv) >= 2 else None
+    try:
+        asyncio.run(main(fixed))
+    except KeyboardInterrupt:
+        pass
+

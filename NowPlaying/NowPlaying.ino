@@ -128,6 +128,7 @@ static void bootPattern() {
 
 void setup() {
   Serial.begin(115200);
+  Serial.setTxTimeoutMs(0);
   Serial.setRxBufferSize(16384);
   // El OLED cuelga del rail BLDO1 (3,3 V) del PMU AXP2101: si no se enciende
   // ANTES de iniciar el panel, la pantalla se queda negra (igual que TamaPoke).
