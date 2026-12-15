@@ -277,17 +277,34 @@ static void renderMusicFrame() {
   submitFlush(gfx);
 }
 
+static const char *resetReasonStr() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  return "PWR";
+    case ESP_RST_EXT:      return "EXT";
+    case ESP_RST_SW:       return "SW";
+    case ESP_RST_PANIC:    return "PANIC";
+    case ESP_RST_INT_WDT:  return "IWDT";
+    case ESP_RST_TASK_WDT: return "TWDT";
+    case ESP_RST_WDT:      return "WDT";
+    case ESP_RST_BROWNOUT: return "BROWN";
+    case ESP_RST_USB:      return "USB";
+    default:               return "OTH";
+  }
+}
+
 // Pantalla de cuota IA (cuando no suena musica): Wi-Fi + AI activo + 4 barras + controles.
 static void usageDraw() {
   gfx->fillScreen(RGB565_BLACK);
 
-  // Estado de red arriba en pequeno
+  // Estado de red + motivo de ultimo reinicio arriba en pequeno
   gfx->setFont(u8g2_font_helvR12_tr);
   gfx->setTextSize(1);
   String netInfo = (WiFi.status() == WL_CONNECTED)
                    ? ("WiFi " + WiFi.localIP().toString())
-                   : (wifiConfigured ? "WiFi connecting..." : "USB mode");
-  drawCentered(netInfo, 38, 0x632C, 240);
+                   : (wifiConfigured ? "WiFi..." : "USB");
+  netInfo += " | R:";
+  netInfo += resetReasonStr();
+  drawCentered(netInfo, 38, 0x632C, 280);
 
   gfx->setFont(u8g2_font_helvB18_tr);
   gfx->setTextSize(1);
@@ -477,13 +494,13 @@ static void pollTouch() {
   static uint32_t lastTapMs = 0;
   static bool wasPressed = false;
   uint32_t now = millis();
-  if (now - lastPoll < 25) return;
+  if (now - lastPoll < 40) return;
   lastPoll = now;
 
   uint8_t buf[6] = {0};
   Wire.beginTransmission(TOUCH_ADDR_CST820);
   Wire.write(0x01);  // CST820_REG_GESTURE
-  if (Wire.endTransmission(false) != 0) {
+  if (Wire.endTransmission(true) != 0) {
     wasPressed = false;
     return;
   }
@@ -664,6 +681,9 @@ void setup() {
   Wire.setTimeOut(50);
   XPowersPMU pmu;
   if (pmu.begin(Wire, AXP2101_SLAVE_ADDRESS, IIC_SDA, IIC_SCL)) {
+    pmu.setVbusCurrentLimit(XPOWERS_AXP2101_VBUS_CUR_LIM_900MA);
+    pmu.setChargeTargetVoltage(XPOWERS_AXP2101_CHG_VOL_4V2);
+    pmu.setChargerConstantCurr(XPOWERS_AXP2101_CHG_CUR_500MA);
     pmu.setBLDO1Voltage(3300);
     pmu.enableBLDO1();
     delay(50);
@@ -676,7 +696,7 @@ void setup() {
   gfx1->begin(GFX_SKIP_OUTPUT_BEGIN);
   gfx0->setUTF8Print(true);
   gfx1->setUTF8Print(true);
-  panel->setBrightness(255);
+  panel->setBrightness(180);
   initTouch();
   initWifiFromNvs();
   bootPattern();
