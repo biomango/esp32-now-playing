@@ -30,7 +30,8 @@
 #include "TouchDrvCSTXXX.hpp"
 #include "pin_config.h"
 
-#define ART 466
+#define ART 234
+#define ART_CENTER 117
 #define CENTER 233
 #define RADIUS 231
 #define BAND_Y0 248
@@ -52,7 +53,11 @@ Arduino_DataBus *bus = new Arduino_ESP32QSPI(
 Arduino_CO5300 *panel = new Arduino_CO5300(
   bus, LCD_RESET, LCD_ROTATION, LCD_WIDTH, LCD_HEIGHT, 6, 0, 0, 0);
 
-Arduino_Canvas *gfx = new Arduino_Canvas(LCD_WIDTH, LCD_HEIGHT, panel);
+// Doble framebuffer en PSRAM: mientras Core 0 envia uno por QSPI DMA,
+// Core 1 ya renderiza el siguiente frame en el otro (~35-40 FPS).
+Arduino_Canvas *gfx0 = new Arduino_Canvas(LCD_WIDTH, LCD_HEIGHT, panel);
+Arduino_Canvas *gfx1 = new Arduino_Canvas(LCD_WIDTH, LCD_HEIGHT, panel);
+Arduino_Canvas *gfx = gfx0;
 
 // Tactil: H0175Y003AMT003 usa CST820 (0x15); panel original Waveshare usa CST9217 (0x5A).
 TouchDrvCST816  touchCst820;
@@ -62,7 +67,7 @@ static uint8_t gTouchAddr = TOUCH_ADDR_CST820;
 static bool gTouchIsCst820 = false;
 
 static uint16_t *artBuf = nullptr;
-static int16_t circleX0[ART], circleX1[ART];
+static int16_t circleX0[LCD_HEIGHT], circleX1[LCD_HEIGHT];
 static bool hasArt = false;
 static bool playing = false;
 static String curTitle;
@@ -75,24 +80,50 @@ static uint32_t lastRotMs = 0;
 static uint8_t activeBtn = 0;
 static uint32_t activeBtnUntil = 0;
 
-// Worker en Core 0 para rotar la mitad superior en paralelo con Core 1
-static SemaphoreHandle_t semStart = nullptr;
-static SemaphoreHandle_t semDone = nullptr;
-static uint16_t *volatile gFb = nullptr;
-static volatile int32_t gCa = 65536, gSa = 0;
+// Pipeline de flush asincrono en Core 0
+static SemaphoreHandle_t semFlushStart = nullptr;
+static SemaphoreHandle_t semFlushDone = nullptr;
+static Arduino_Canvas *volatile flushTarget = nullptr;
+static bool flushInFlight = false;
 
-static void renderHalf(uint16_t *fb, int yStart, int yEnd, int32_t ca, int32_t sa) {
-  const int32_t cFixed = (CENTER << 16) + 32768;
-  // Bloques 16x16 para aprovechar la cache L1 al leer artBuf en PSRAM
-  for (int ty = yStart; ty < yEnd; ty += 16) {
-    int tyEnd = min(ty + 16, yEnd);
-    for (int tx = 0; tx < ART; tx += 16) {
-      int txEnd = min(tx + 16, ART);
+static void flushWorker(void *) {
+  for (;;) {
+    xSemaphoreTake(semFlushStart, portMAX_DELAY);
+    if (flushTarget) flushTarget->flush();
+    xSemaphoreGive(semFlushDone);
+  }
+}
+
+static void waitFlush() {
+  if (flushInFlight) {
+    xSemaphoreTake(semFlushDone, portMAX_DELAY);
+    flushInFlight = false;
+  }
+}
+
+static void submitFlush(Arduino_Canvas *c) {
+  if (semFlushStart && semFlushDone) {
+    waitFlush();
+    flushTarget = c;
+    flushInFlight = true;
+    xSemaphoreGive(semFlushStart);
+  } else {
+    c->flush();
+  }
+}
+
+static void renderRotated(uint16_t *fb, int32_t ca, int32_t sa) {
+  const int32_t cFixed = (ART_CENTER << 16) + 32768;
+  // Bloques 16x16 con textura 234x234: cada bloque cabe en cache L1
+  for (int ty = 0; ty < LCD_HEIGHT; ty += 16) {
+    int tyEnd = min(ty + 16, LCD_HEIGHT);
+    for (int tx = 0; tx < LCD_WIDTH; tx += 16) {
+      int txEnd = min(tx + 16, LCD_WIDTH);
       for (int y = ty; y < tyEnd; y++) {
         int x0 = max(tx, (int)circleX0[y]);
         int x1 = min(txEnd - 1, (int)circleX1[y]);
         if (x0 > x1) continue;
-        uint16_t *row = fb + y * ART;
+        uint16_t *row = fb + y * LCD_WIDTH;
         int dy = y - CENTER;
         int dx0 = x0 - CENTER;
         int32_t u = cFixed + dx0 * ca - dy * sa;
@@ -113,14 +144,6 @@ static void renderHalf(uint16_t *fb, int yStart, int yEnd, int32_t ca, int32_t s
         }
       }
     }
-  }
-}
-
-static void rotWorker(void *) {
-  for (;;) {
-    xSemaphoreTake(semStart, portMAX_DELAY);
-    renderHalf(gFb, 0, CENTER, gCa, gSa);
-    xSemaphoreGive(semDone);
   }
 }
 
@@ -203,50 +226,77 @@ static void drawTitleOverlay() {
   drawControls(BTN_MUSIC_Y, true);
 }
 
-// Dibuja la portada 466x466 rotada en el framebuffer circular con franja oscura para el texto.
+// Dibuja la portada rotada en el buffer libre y lo envia al panel en paralelo.
 static void renderMusicFrame() {
+  // Alternar al buffer que NO esta usando Core 0
+  gfx = (gfx == gfx0) ? gfx1 : gfx0;
   uint16_t *fb = gfx->getFramebuffer();
   if (!fb) return;
 
   if (!hasArt || !artBuf) {
     gfx->fillScreen(RGB565_BLACK);
     drawTitleOverlay();
-    gfx->flush();
+    submitFlush(gfx);
     return;
   }
 
   float rad = angleDeg * 0.0174532925f;
-  int32_t ca = (int32_t)(cosf(rad) * 65536.0f);
-  int32_t sa = (int32_t)(sinf(rad) * 65536.0f);
+  const float scale = (float)ART / (float)LCD_WIDTH;
+  int32_t ca = (int32_t)(cosf(rad) * scale * 65536.0f);
+  int32_t sa = (int32_t)(sinf(rad) * scale * 65536.0f);
 
-  if (semStart && semDone) {
-    gFb = fb;
-    gCa = ca;
-    gSa = sa;
-    xSemaphoreGive(semStart);
-    renderHalf(fb, CENTER, ART, ca, sa);
-    xSemaphoreTake(semDone, portMAX_DELAY);
-  } else {
-    renderHalf(fb, 0, ART, ca, sa);
-  }
-
+  renderRotated(fb, ca, sa);
   drawTitleOverlay();
-  gfx->flush();
+  submitFlush(gfx);
 }
 
-// Pantalla de cuota IA (cuando no suena musica): hasta 4 filas con barra + controles abajo.
+// Pantalla de cuota IA (cuando no suena musica): estado de AI activo + 4 barras + controles.
 static void usageDraw() {
   gfx->fillScreen(RGB565_BLACK);
   gfx->setFont(u8g2_font_helvB18_tr);
   gfx->setTextSize(1);
-  drawCentered("AI Usage", 72, 0x7BEF, 300);
-  if (usageTxt.length() == 0) {
+  drawCentered("AI Usage", 64, 0x7BEF, 300);
+
+  // Parsear primera linea opcional "@ACTIVE|count|texto"
+  int activeCount = 0;
+  String activeInfo = "Idle";
+  int pos = 0;
+  if (usageTxt.startsWith("@ACTIVE|")) {
+    int nl = usageTxt.indexOf('\n');
+    String line0 = (nl < 0) ? usageTxt : usageTxt.substring(0, nl);
+    pos = (nl < 0) ? usageTxt.length() : nl + 1;
+    int a = line0.indexOf('|');
+    int b = line0.indexOf('|', a + 1);
+    if (b > a) {
+      activeCount = line0.substring(a + 1, b).toInt();
+      activeInfo = line0.substring(b + 1);
+    }
+  }
+
+  // Indicador de AI trabajando (punto verde si activo, gris si inactivo)
+  uint16_t dotCol = (activeCount > 0) ? 0x07E0 : 0x632C;
+  uint16_t txtCol = (activeCount > 0) ? 0x87F0 : 0x9CF3;
+  gfx->setFont(u8g2_font_wqy16_t_gb2312);
+  gfx->setTextSize(1);
+  String statusStr = fitText(activeInfo, 290);
+  int16_t sx1, sy1; uint16_t sw, sh;
+  gfx->getTextBounds(statusStr.c_str(), 0, 0, &sx1, &sy1, &sw, &sh);
+  int totalW = 18 + (int)sw;
+  int startX = (LCD_WIDTH - totalW) / 2;
+  if (startX < 64) startX = 64;
+  gfx->fillCircle(startX + 5, 91, 5, dotCol);
+  gfx->setTextColor(txtCol);
+  gfx->setCursor(startX + 16, 97);
+  gfx->print(statusStr);
+
+  if (pos >= (int)usageTxt.length()) {
     gfx->setFont(u8g2_font_helvB14_tr);
     drawCentered("Waiting for data...", 225, 0x7BEF, 340);
     drawControls(BTN_IDLE_Y, false);
     return;
   }
-  int y = 114, pos = 0, rows = 0;
+
+  int y = 132, rows = 0;
   while (pos < (int)usageTxt.length() && rows < 4) {
     int nl = usageTxt.indexOf('\n', pos);
     if (nl < 0) nl = usageTxt.length();
@@ -271,21 +321,25 @@ static void usageDraw() {
     gfx->setCursor(388 - (int)w, y);
     gfx->print(ps);
 
-    gfx->drawRoundRect(78, y + 7, 310, 14, 5, 0x4208);
+    gfx->drawRoundRect(78, y + 6, 310, 13, 5, 0x4208);
     int fillW = 310 * pct / 100;
-    if (fillW > 2) gfx->fillRoundRect(78, y + 7, fillW, 14, 5, col);
+    if (fillW > 2) gfx->fillRoundRect(78, y + 6, fillW, 13, 5, col);
 
     gfx->setFont(u8g2_font_helvR12_tr);
     gfx->setTextColor(0x9CF3);
-    gfx->setCursor(78, y + 38);
+    gfx->setCursor(78, y + 35);
     gfx->print(reset.substring(0, 28));
-    y += 66;
+    y += 61;
     rows++;
   }
   drawControls(BTN_IDLE_Y, false);
 }
 
-static void usageScreen() { usageDraw(); gfx->flush(); }
+static void usageScreen() {
+  gfx = (gfx == gfx0) ? gfx1 : gfx0;
+  usageDraw();
+  submitFlush(gfx);
+}
 
 static void initTouch() {
   touchCst820.setPins(TP_RESET, TP_INT);
@@ -370,12 +424,13 @@ static void pollTouch() {
 static void bootPattern() {
   const uint16_t cols[] = {RGB565_RED, RGB565_GREEN, RGB565_BLUE, RGB565_WHITE};
   for (uint16_t c : cols) {
-    gfx->fillScreen(c);
-    gfx->flush();
-    delay(200);
+    gfx0->fillScreen(c);
+    gfx0->flush();
+    delay(180);
   }
-  gfx->fillScreen(RGB565_BLACK);
-  gfx->flush();
+  gfx0->fillScreen(RGB565_BLACK);
+  gfx1->fillScreen(RGB565_BLACK);
+  gfx0->flush();
 }
 
 void setup() {
@@ -386,22 +441,22 @@ void setup() {
   Serial.setTxTimeoutMs(0);
 
   artBuf = (uint16_t *)ps_malloc((size_t)ART * ART * sizeof(uint16_t));
-  for (int y = 0; y < ART; y++) {
+  for (int y = 0; y < LCD_HEIGHT; y++) {
     int dy = y - CENTER;
     int r2 = RADIUS * RADIUS - dy * dy;
     if (r2 <= 0) {
-      circleX0[y] = ART;
+      circleX0[y] = LCD_WIDTH;
       circleX1[y] = -1;
     } else {
       int hw = (int)sqrtf((float)r2);
       circleX0[y] = max(0, CENTER - hw);
-      circleX1[y] = min(ART - 1, CENTER + hw);
+      circleX1[y] = min(LCD_WIDTH - 1, CENTER + hw);
     }
   }
-  semStart = xSemaphoreCreateBinary();
-  semDone = xSemaphoreCreateBinary();
-  if (semStart && semDone) {
-    xTaskCreatePinnedToCore(rotWorker, "rot", 2048, nullptr, 1, nullptr, 0);
+  semFlushStart = xSemaphoreCreateBinary();
+  semFlushDone = xSemaphoreCreateBinary();
+  if (semFlushStart && semFlushDone) {
+    xTaskCreatePinnedToCore(flushWorker, "flush", 4096, nullptr, 2, nullptr, 0);
   }
 
   // El OLED cuelga del rail BLDO1 (3,3 V) del PMU AXP2101: si no se enciende
@@ -415,11 +470,13 @@ void setup() {
     delay(50);
   }
   Serial.println("NowPlaying: init display");
-  if (!gfx->begin(80000000)) {
-    Serial.println("gfx->begin(80MHz) failed, retry 40MHz");
-    gfx->begin(40000000);
+  if (!gfx0->begin(80000000)) {
+    Serial.println("gfx0->begin(80MHz) failed, retry 40MHz");
+    gfx0->begin(40000000);
   }
-  gfx->setUTF8Print(true);
+  gfx1->begin(GFX_SKIP_OUTPUT_BEGIN);
+  gfx0->setUTF8Print(true);
+  gfx1->setUTF8Print(true);
   panel->setBrightness(255);
   initTouch();
   bootPattern();
@@ -461,7 +518,9 @@ void loop() {
           hasArt = true;
           angleDeg = 0.0f;
           lastRotMs = millis();
-          gfx->fillScreen(RGB565_BLACK);
+          waitFlush();
+          gfx0->fillScreen(RGB565_BLACK);
+          gfx1->fillScreen(RGB565_BLACK);
           if (playing) renderMusicFrame();
         }
         Serial.write(0x06);
@@ -486,7 +545,9 @@ void loop() {
         if (!playing) {
           usageScreen();
         } else {
-          gfx->fillScreen(RGB565_BLACK);
+          waitFlush();
+          gfx0->fillScreen(RGB565_BLACK);
+          gfx1->fillScreen(RGB565_BLACK);
           lastRotMs = millis();
           renderMusicFrame();
         }
@@ -513,11 +574,11 @@ void loop() {
     usageScreen();
   }
 
-  // Rotacion fluida a velocidad angular constante (~18 deg/s) sin pausa artificial
+  // Rotacion fluida a velocidad angular constante (~18 deg/s) con doble buffer
   if (playing && hasArt) {
     uint32_t now = millis();
     uint32_t dt = now - lastRotMs;
-    if (dt >= 16) {
+    if (dt >= 12) {
       if (dt > 200) dt = 200;
       lastRotMs = now;
       angleDeg += dt * 0.018f;

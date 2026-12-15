@@ -29,7 +29,7 @@ from winsdk.windows.media.control import (
 )
 from winsdk.windows.storage.streams import Buffer, InputStreamOptions
 
-ART = 466
+ART = 234
 USAGE_EVERY = 60  # seconds between `agy usage --json` polls
 ESPRESSIF_VID = 0x303A
 BRIDGE_VIDS = {0x10C4, 0x1A86, 0x0403}  # CP210x, CH340/CH343, FTDI
@@ -266,7 +266,7 @@ def send_packet(ser: serial.Serial, kind: int, payload: bytes) -> bool:
 
 
 def send_art(ser: serial.Serial, rgb565: bytes):
-    strip = 16
+    strip = 26
     row_bytes = ART * 2
     for y in range(0, ART, strip):
         if _stop_event.is_set():
@@ -276,11 +276,85 @@ def send_art(ser: serial.Serial, rgb565: bytes):
         send_packet(ser, 6, struct.pack("<HH", y, h) + chunk)
 
 
+def read_active_ai() -> tuple[int, str]:
+    """Detect active Antigravity conversations (`agy conversations list`) and running AI apps."""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    active_titles: list[str] = []
+    exe = find_agy()
+    if exe:
+        try:
+            r = subprocess.run(
+                [exe, "conversations", "list", "--limit", "0"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                creationflags=flags,
+            )
+            if r.returncode == 0:
+                for line in r.stdout.splitlines():
+                    # Columns: ID  SIZE  MODIFIED  STATUS  TITLE
+                    parts = line.split()
+                    if len(parts) >= 6 and parts[4].lower() == "active":
+                        # Extract title after "active"
+                        idx = line.find("active")
+                        title = line[idx + 6 :].strip() if idx >= 0 else ""
+                        if not title or title == "(untitled)":
+                            title = "Antigravity"
+                        active_titles.append(title)
+        except Exception as e:
+            log.warning("agy conversations list error: %s", e)
+
+    if active_titles:
+        shown = ", ".join(active_titles[:2])
+        if len(active_titles) > 2:
+            shown += f" +{len(active_titles) - 2}"
+        return len(active_titles), f"Active({len(active_titles)}): {shown}"
+
+    # Fallback: check running Windows AI desktop/CLI apps
+    known = {
+        "antigravity.exe": "Antigravity",
+        "claude.exe": "Claude",
+        "cursor.exe": "Cursor",
+        "ollama.exe": "Ollama",
+        "lm studio.exe": "LM Studio",
+        "codex.exe": "Codex",
+    }
+    found: list[str] = []
+    try:
+        r = subprocess.run(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=flags,
+        )
+        if r.returncode == 0:
+            seen = set()
+            for line in r.stdout.splitlines():
+                if not line.startswith('"'):
+                    continue
+                name = line.split('"', 2)[1].lower()
+                if name in known and name not in seen:
+                    seen.add(name)
+                    found.append(known[name])
+    except Exception:
+        pass
+
+    if found:
+        return len(found), "Running: " + ", ".join(found[:3])
+    return 0, "AI Idle"
+
+
 async def run_session(ser: serial.Serial, mgr, port: str):
     last = None
     was_playing = None
     next_usage = 0.0
+    next_active = 0.0
     next_media = 0.0
+    cached_usage = ""
+    cached_active = "@ACTIVE|0|AI Idle"
+    last_sent_panel = None
+
     while not _stop_event.is_set():
         drain_touch_cmds(ser)
         while _pending_cmds:
@@ -288,11 +362,25 @@ async def run_session(ser: serial.Serial, mgr, port: str):
             await handle_cmd(cmd, mgr)
 
         now = time.time()
+        panel_dirty = False
         if now >= next_usage:
             next_usage = now + USAGE_EVERY
             usage = await asyncio.to_thread(read_usage)
             if usage:
-                send_packet(ser, 4, usage.encode("utf-8"))
+                cached_usage = usage
+                panel_dirty = True
+
+        if now >= next_active:
+            next_active = now + 10.0
+            cnt, info = await asyncio.to_thread(read_active_ai)
+            cached_active = f"@ACTIVE|{cnt}|{info}"
+            panel_dirty = True
+
+        if panel_dirty:
+            payload_txt = f"{cached_active}\n{cached_usage}" if cached_usage else cached_active
+            if payload_txt != last_sent_panel:
+                last_sent_panel = payload_txt
+                send_packet(ser, 4, payload_txt.encode("utf-8"))
 
         if now >= next_media:
             next_media = now + 0.5
