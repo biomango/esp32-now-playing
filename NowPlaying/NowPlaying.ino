@@ -1,20 +1,21 @@
 // NowPlaying: muestra en la pantalla CO5300 (Waveshare ESP32-S3-AMOLED-1.75)
-// la cancion que suena en el PC: portada 466x466 giratoria + titulo + artista
-// + controles tactiles (anterior / pausa / siguiente). Cuando no suena musica,
-// muestra la cuota de Antigravity / Gemini.
+// la cancion que suena en el PC (portada 234x234 giratoria a pantalla completa,
+// titulo, artista y controles tactiles) o la cuota de Antigravity / Gemini + AI activo.
+// Soporta conexion por USB serie y por Wi-Fi TCP (descubrimiento automatico por UDP).
 //
 // Arduino IDE: Placa ESP32S3 Dev Module, USB Mode: Hardware CDC and JTAG,
 // "USB CDC On Boot: Enabled", PSRAM: OPI.
 // Librerias: "GFX Library for Arduino", U8g2, XPowersLib, SensorLib.
 //
-// Protocolo por USB serie (PC -> ESP32):
+// Protocolo (PC -> ESP32, mismo formato por USB y Wi-Fi TCP):
 //   0xAA 0x55 | tipo (1 byte) | largo uint32 LE | payload
 //   tipo 1: texto UTF-8 "titulo\nartista"
 //   tipo 3: borrar portada (no hay caratula)
-//   tipo 4: uso de cuota IA, UTF-8, una linea por limite: "etiqueta|porcentaje|reinicio"
-//   tipo 5: estado de musica, 1 byte: 1 = suena, 0 = no suena (entonces se ve la cuota)
+//   tipo 4: uso de cuota IA, UTF-8, linea opcional "@ACTIVE|n|texto" + "etiqueta|pct|reset"
+//   tipo 5: estado de musica, 1 byte: 1 = suena, 0 = no suena
 //   tipo 6: franja de portada: uint16 y, uint16 h, ART * h * 2 bytes RGB565 LE
 //   tipo 7: ping (len 0)
+//   tipo 8: guardar Wi-Fi: UTF-8 "ssid\npassword" (se guarda en NVS y conecta)
 //
 // Protocolo ESP32 -> PC (1 byte):
 //   0x06: ACK
@@ -25,6 +26,9 @@
 #include <Arduino_GFX_Library.h>
 #include <U8g2lib.h>  // solo se usan las fuentes u8g2_font_*
 #include <Wire.h>
+#include <WiFi.h>
+#include <WiFiUdp.h>
+#include <Preferences.h>
 #define XPOWERS_CHIP_AXP2101
 #include <XPowersLib.h>
 #include "TouchDrvCSTXXX.hpp"
@@ -48,6 +52,9 @@
 #define CMD_PLAY 0x12
 #define CMD_NEXT 0x13
 
+#define TCP_PORT 5678
+#define UDP_PORT 5679
+
 Arduino_DataBus *bus = new Arduino_ESP32QSPI(
   LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3);
 Arduino_CO5300 *panel = new Arduino_CO5300(
@@ -65,6 +72,15 @@ TouchDrvCST92xx touchCst9217;
 TouchDrvInterface *touch = nullptr;
 static uint8_t gTouchAddr = TOUCH_ADDR_CST820;
 static bool gTouchIsCst820 = false;
+
+// Wi-Fi TCP + descubrimiento UDP
+static WiFiServer tcpServer(TCP_PORT);
+static WiFiClient wifiClient;
+static WiFiUDP udp;
+static bool wifiConfigured = false;
+static bool wifiWasConnected = false;
+static uint32_t lastBeaconMs = 0;
+static Stream *activeLink = &Serial;
 
 static uint16_t *artBuf = nullptr;
 static int16_t circleX0[LCD_HEIGHT], circleX1[LCD_HEIGHT];
@@ -147,17 +163,17 @@ static void renderRotated(uint16_t *fb, int32_t ca, int32_t sa) {
   }
 }
 
-// Lee exactamente n bytes (con timeout); false si se corta.
-static bool readN(uint8_t *dst, size_t n) {
+// Lee exactamente n bytes de s (con timeout); false si se corta.
+static bool readN(Stream *s, uint8_t *dst, size_t n) {
   uint32_t t0 = millis();
   while (n) {
-    int a = Serial.available();
+    int a = s->available();
     if (a <= 0) {
       if (millis() - t0 > 3000) return false;
       delay(1);
       continue;
     }
-    size_t got = Serial.readBytes(dst, min((size_t)a, n));
+    size_t got = s->readBytes(dst, min((size_t)a, n));
     dst += got; n -= got; t0 = millis();
   }
   return true;
@@ -170,7 +186,6 @@ static String fitText(const String &s, int maxW) {
   if ((int)w <= maxW) return s;
   int len = s.length();
   while (len > 0) {
-    // retroceder un caracter UTF-8 completo
     len--;
     while (len > 0 && ((uint8_t)s[len] & 0xC0) == 0x80) len--;
     String cand = s.substring(0, len) + "...";
@@ -228,7 +243,6 @@ static void drawTitleOverlay() {
 
 // Dibuja la portada rotada en el buffer libre y lo envia al panel en paralelo.
 static void renderMusicFrame() {
-  // Alternar al buffer que NO esta usando Core 0
   gfx = (gfx == gfx0) ? gfx1 : gfx0;
   uint16_t *fb = gfx->getFramebuffer();
   if (!fb) return;
@@ -250,16 +264,25 @@ static void renderMusicFrame() {
   submitFlush(gfx);
 }
 
-// Pantalla de cuota IA (cuando no suena musica): estado de AI activo + 4 barras + controles.
+// Pantalla de cuota IA (cuando no suena musica): Wi-Fi + AI activo + 4 barras + controles.
 static void usageDraw() {
   gfx->fillScreen(RGB565_BLACK);
+
+  // Estado de red arriba en pequeno
+  gfx->setFont(u8g2_font_helvR12_tr);
+  gfx->setTextSize(1);
+  String netInfo = (WiFi.status() == WL_CONNECTED)
+                   ? ("WiFi " + WiFi.localIP().toString())
+                   : (wifiConfigured ? "WiFi connecting..." : "USB mode");
+  drawCentered(netInfo, 38, 0x632C, 240);
+
   gfx->setFont(u8g2_font_helvB18_tr);
   gfx->setTextSize(1);
-  drawCentered("AI Usage", 64, 0x7BEF, 300);
+  drawCentered("AI Usage", 68, 0x7BEF, 300);
 
   // Parsear primera linea opcional "@ACTIVE|count|texto"
   int activeCount = 0;
-  String activeInfo = "Idle";
+  String activeInfo = "AI Idle";
   int pos = 0;
   if (usageTxt.startsWith("@ACTIVE|")) {
     int nl = usageTxt.indexOf('\n');
@@ -284,9 +307,9 @@ static void usageDraw() {
   int totalW = 18 + (int)sw;
   int startX = (LCD_WIDTH - totalW) / 2;
   if (startX < 64) startX = 64;
-  gfx->fillCircle(startX + 5, 91, 5, dotCol);
+  gfx->fillCircle(startX + 5, 93, 5, dotCol);
   gfx->setTextColor(txtCol);
-  gfx->setCursor(startX + 16, 97);
+  gfx->setCursor(startX + 16, 99);
   gfx->print(statusStr);
 
   if (pos >= (int)usageTxt.length()) {
@@ -339,6 +362,79 @@ static void usageScreen() {
   gfx = (gfx == gfx0) ? gfx1 : gfx0;
   usageDraw();
   submitFlush(gfx);
+}
+
+static void startWifi(const String &ssid, const String &pass) {
+  if (ssid.length() == 0) return;
+  wifiConfigured = true;
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);  // baja latencia para portadas y toques
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  Serial.printf("NowPlaying: WiFi connecting to %s\n", ssid.c_str());
+}
+
+static void initWifiFromNvs() {
+  Preferences prefs;
+  if (prefs.begin("npwifi", true)) {
+    String ssid = prefs.getString("ssid", "");
+    String pass = prefs.getString("pass", "");
+    prefs.end();
+    if (ssid.length() > 0) startWifi(ssid, pass);
+  }
+}
+
+static void pollWifi() {
+  bool conn = (WiFi.status() == WL_CONNECTED);
+  if (conn && !wifiWasConnected) {
+    wifiWasConnected = true;
+    tcpServer.begin();
+    tcpServer.setNoDelay(true);
+    udp.begin(UDP_PORT);
+    Serial.printf("NowPlaying: WiFi IP %s\n", WiFi.localIP().toString().c_str());
+    if (!playing) usageScreen();
+  } else if (!conn && wifiWasConnected) {
+    wifiWasConnected = false;
+    if (wifiClient) wifiClient.stop();
+    if (!playing) usageScreen();
+  }
+  if (!conn) return;
+
+  // Aceptar nueva conexion TCP del PC (reemplaza la anterior)
+  if (tcpServer.hasClient()) {
+    if (wifiClient) wifiClient.stop();
+    wifiClient = tcpServer.available();
+    wifiClient.setNoDelay(true);
+    activeLink = &wifiClient;
+  }
+
+  // Responder a descubrimiento UDP o emitir beacon cada 2 s si no hay cliente TCP
+  int pkt = udp.parsePacket();
+  if (pkt > 0) {
+    char buf[32];
+    int n = udp.read(buf, sizeof(buf) - 1);
+    if (n > 0) {
+      buf[n] = 0;
+      if (strstr(buf, "WHO_IS_NOWPLAYING")) {
+        udp.beginPacket(udp.remoteIP(), udp.remotePort());
+        udp.printf("NOWPLAYING_ESP32:%d", TCP_PORT);
+        udp.endPacket();
+      }
+    }
+  }
+  if (!wifiClient.connected() && (millis() - lastBeaconMs >= 2000)) {
+    lastBeaconMs = millis();
+    udp.beginPacket(IPAddress(255, 255, 255, 255), UDP_PORT);
+    udp.printf("NOWPLAYING_ESP32:%d", TCP_PORT);
+    udp.endPacket();
+  }
+}
+
+static void sendCtrlCmd(uint8_t cmd) {
+  if (wifiClient && wifiClient.connected()) {
+    wifiClient.write(cmd);
+  }
+  Serial.write(cmd);
 }
 
 static void initTouch() {
@@ -405,13 +501,13 @@ static void pollTouch() {
       lastTapMs = now;
       if (x < 185) {
         activeBtn = 1;
-        Serial.write(CMD_PREV);
+        sendCtrlCmd(CMD_PREV);
       } else if (x <= 281) {
         activeBtn = 2;
-        Serial.write(CMD_PLAY);
+        sendCtrlCmd(CMD_PLAY);
       } else {
         activeBtn = 3;
-        Serial.write(CMD_NEXT);
+        sendCtrlCmd(CMD_NEXT);
       }
       activeBtnUntil = now + 180;
       if (!playing) usageScreen();
@@ -420,13 +516,108 @@ static void pollTouch() {
   wasPressed = pressed;
 }
 
-// Patron de prueba al arrancar: confirma que el panel y la orientacion estan bien.
+static void handleStream(Stream *link) {
+  if (link->read() != 0xAA) return;
+  uint8_t b;
+  if (!readN(link, &b, 1) || b != 0x55) return;
+  uint8_t hdr[5];
+  if (!readN(link, hdr, 5)) return;
+  uint8_t type = hdr[0];
+  uint32_t len = hdr[1] | (hdr[2] << 8) | (hdr[3] << 16) | ((uint32_t)hdr[4] << 24);
+  activeLink = link;
+
+  if (type == 1 && len < 1024) {
+    static char txt[1025];
+    if (!readN(link, (uint8_t *)txt, len)) return;
+    txt[len] = 0;
+    String s(txt);
+    int nl = s.indexOf('\n');
+    curTitle = nl < 0 ? s : s.substring(0, nl);
+    curArtist = nl < 0 ? "" : s.substring(nl + 1);
+    if (playing) renderMusicFrame();
+    link->write(0x06);
+  } else if (type == 6 && len >= 4) {
+    uint8_t sh[4];
+    if (!readN(link, sh, 4)) return;
+    uint16_t sy = sh[0] | (sh[1] << 8);
+    uint16_t shh = sh[2] | (sh[3] << 8);
+    if (artBuf && len == 4 + (uint32_t)ART * shh * 2 && sy + shh <= ART) {
+      if (sy == 0) hasArt = false;
+      if (!readN(link, (uint8_t *)(artBuf + (size_t)sy * ART), (size_t)ART * shh * 2)) return;
+      if (sy + shh >= ART) {
+        hasArt = true;
+        angleDeg = 0.0f;
+        lastRotMs = millis();
+        waitFlush();
+        gfx0->fillScreen(RGB565_BLACK);
+        gfx1->fillScreen(RGB565_BLACK);
+        if (playing) renderMusicFrame();
+      }
+      link->write(0x06);
+    } else {
+      uint32_t rem = len - 4;
+      uint8_t d;
+      while (rem-- && readN(link, &d, 1)) {}
+    }
+  } else if (type == 4 && len < 1024) {
+    static char u[1025];
+    if (!readN(link, (uint8_t *)u, len)) return;
+    u[len] = 0;
+    usageTxt = String(u);
+    if (!playing) usageScreen();
+    link->write(0x06);
+  } else if (type == 5 && len == 1) {
+    uint8_t st;
+    if (!readN(link, &st, 1)) return;
+    bool now = st != 0;
+    if (now != playing) {
+      playing = now;
+      if (!playing) {
+        usageScreen();
+      } else {
+        waitFlush();
+        gfx0->fillScreen(RGB565_BLACK);
+        gfx1->fillScreen(RGB565_BLACK);
+        lastRotMs = millis();
+        renderMusicFrame();
+      }
+    }
+    link->write(0x06);
+  } else if (type == 3 && len == 0) {
+    hasArt = false;
+    if (playing) renderMusicFrame();
+    link->write(0x06);
+  } else if (type == 7 && len == 0) {
+    link->write(0x06);
+  } else if (type == 8 && len < 256) {
+    static char wbuf[257];
+    if (!readN(link, (uint8_t *)wbuf, len)) return;
+    wbuf[len] = 0;
+    String s(wbuf);
+    int nl = s.indexOf('\n');
+    String ssid = (nl < 0) ? s : s.substring(0, nl);
+    String pass = (nl < 0) ? "" : s.substring(nl + 1);
+    Preferences prefs;
+    if (prefs.begin("npwifi", false)) {
+      prefs.putString("ssid", ssid);
+      prefs.putString("pass", pass);
+      prefs.end();
+    }
+    link->write(0x06);
+    startWifi(ssid, pass);
+    if (!playing) usageScreen();
+  } else {
+    uint8_t d;
+    while (len-- && readN(link, &d, 1)) {}
+  }
+}
+
 static void bootPattern() {
   const uint16_t cols[] = {RGB565_RED, RGB565_GREEN, RGB565_BLUE, RGB565_WHITE};
   for (uint16_t c : cols) {
     gfx0->fillScreen(c);
     gfx0->flush();
-    delay(180);
+    delay(160);
   }
   gfx0->fillScreen(RGB565_BLACK);
   gfx1->fillScreen(RGB565_BLACK);
@@ -434,8 +625,6 @@ static void bootPattern() {
 }
 
 void setup() {
-  // En ESP32-S3 HWCDC, setRxBufferSize DEBE llamarse ANTES de Serial.begin(),
-  // si no el bufer RX queda en 256 bytes y se pierden datos al recibir la portada.
   Serial.setRxBufferSize(32768);
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);
@@ -459,8 +648,6 @@ void setup() {
     xTaskCreatePinnedToCore(flushWorker, "flush", 4096, nullptr, 2, nullptr, 0);
   }
 
-  // El OLED cuelga del rail BLDO1 (3,3 V) del PMU AXP2101: si no se enciende
-  // ANTES de iniciar el panel, la pantalla se queda negra (igual que TamaPoke).
   Wire.begin(IIC_SDA, IIC_SCL);
   Wire.setTimeOut(50);
   XPowersPMU pmu;
@@ -479,102 +666,31 @@ void setup() {
   gfx1->setUTF8Print(true);
   panel->setBrightness(255);
   initTouch();
+  initWifiFromNvs();
   bootPattern();
   usageScreen();
   Serial.println("NowPlaying: ready");
 }
 
 void loop() {
-  // Procesar paquetes entrantes con prioridad
-  if (Serial.available() >= 1) {
-    if (Serial.read() != 0xAA) return;
-    uint8_t b;
-    if (!readN(&b, 1) || b != 0x55) return;
-    uint8_t hdr[5];
-    if (!readN(hdr, 5)) return;
-    uint8_t type = hdr[0];
-    uint32_t len = hdr[1] | (hdr[2] << 8) | (hdr[3] << 16) | ((uint32_t)hdr[4] << 24);
+  pollWifi();
 
-    if (type == 1 && len < 1024) {
-      static char txt[1025];
-      if (!readN((uint8_t *)txt, len)) return;
-      txt[len] = 0;
-      String s(txt);
-      int nl = s.indexOf('\n');
-      curTitle = nl < 0 ? s : s.substring(0, nl);
-      curArtist = nl < 0 ? "" : s.substring(nl + 1);
-      if (playing) renderMusicFrame();
-      Serial.write(0x06);
-    } else if (type == 6 && len >= 4) {
-      // Franja de portada: uint16 y, uint16 h, seguido de ART * h * 2 bytes RGB565
-      uint8_t sh[4];
-      if (!readN(sh, 4)) return;
-      uint16_t sy = sh[0] | (sh[1] << 8);
-      uint16_t shh = sh[2] | (sh[3] << 8);
-      if (artBuf && len == 4 + (uint32_t)ART * shh * 2 && sy + shh <= ART) {
-        if (sy == 0) hasArt = false;
-        if (!readN((uint8_t *)(artBuf + (size_t)sy * ART), (size_t)ART * shh * 2)) return;
-        if (sy + shh >= ART) {
-          hasArt = true;
-          angleDeg = 0.0f;
-          lastRotMs = millis();
-          waitFlush();
-          gfx0->fillScreen(RGB565_BLACK);
-          gfx1->fillScreen(RGB565_BLACK);
-          if (playing) renderMusicFrame();
-        }
-        Serial.write(0x06);
-      } else {
-        uint32_t rem = len - 4;
-        uint8_t d;
-        while (rem-- && readN(&d, 1)) {}
-      }
-    } else if (type == 4 && len < 1024) {
-      static char u[1025];
-      if (!readN((uint8_t *)u, len)) return;
-      u[len] = 0;
-      usageTxt = String(u);
-      if (!playing) usageScreen();
-      Serial.write(0x06);
-    } else if (type == 5 && len == 1) {
-      uint8_t st;
-      if (!readN(&st, 1)) return;
-      bool now = st != 0;
-      if (now != playing) {
-        playing = now;
-        if (!playing) {
-          usageScreen();
-        } else {
-          waitFlush();
-          gfx0->fillScreen(RGB565_BLACK);
-          gfx1->fillScreen(RGB565_BLACK);
-          lastRotMs = millis();
-          renderMusicFrame();
-        }
-      }
-      Serial.write(0x06);
-    } else if (type == 3 && len == 0) {
-      hasArt = false;
-      if (playing) renderMusicFrame();
-      Serial.write(0x06);
-    } else if (type == 7 && len == 0) {
-      Serial.write(0x06);
-    } else {
-      uint8_t d;
-      while (len-- && readN(&d, 1)) {}
-    }
+  if (Serial.available() >= 1) {
+    handleStream(&Serial);
+    return;
+  }
+  if (wifiClient && wifiClient.connected() && wifiClient.available() >= 1) {
+    handleStream(&wifiClient);
     return;
   }
 
   pollTouch();
 
-  // Quitar highlight del boton tactil en pantalla idle
   if (!playing && activeBtn && millis() >= activeBtnUntil) {
     activeBtn = 0;
     usageScreen();
   }
 
-  // Rotacion fluida a velocidad angular constante (~18 deg/s) con doble buffer
   if (playing && hasArt) {
     uint32_t now = millis();
     uint32_t dt = now - lastRotMs;

@@ -1,7 +1,8 @@
-"""Windows system-tray companion app for esp32-now-playing.
+"""Windows system-tray companion app for esp32-now-playing (USB + Wi-Fi).
 
-Sends current Windows media (album art, title, artist) and Antigravity AI
-quota (`agy usage --json`) to the ESP32-S3 over USB serial, and handles touch
+Sends current Windows media (album art, title, artist), Antigravity AI quota
+(`agy usage --json`), and active AI status (`agy conversations list` / running
+AI apps) to the ESP32-S3 over USB serial or Wi-Fi TCP, and handles touch
 playback controls (Previous / Play-Pause / Next) sent back from the ESP32.
 """
 import asyncio
@@ -11,13 +12,17 @@ from io import BytesIO
 import json
 import logging
 import os
+import select
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import tkinter as tk
+from tkinter import messagebox
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
@@ -34,6 +39,9 @@ USAGE_EVERY = 60  # seconds between `agy usage --json` polls
 ESPRESSIF_VID = 0x303A
 BRIDGE_VIDS = {0x10C4, 0x1A86, 0x0403}  # CP210x, CH340/CH343, FTDI
 
+TCP_PORT = 5678
+UDP_PORT = 5679
+
 CMD_PREV = 0x11
 CMD_PLAY = 0x12
 CMD_NEXT = 0x13
@@ -44,6 +52,9 @@ VK_MEDIA_PLAY_PAUSE = 0xB3
 KEYEVENTF_KEYUP = 0x0002
 
 LOG_PATH = os.path.join(tempfile.gettempdir(), "NowPlayingPC.log")
+CONFIG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", tempfile.gettempdir()), "NowPlayingPC")
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+
 logging.basicConfig(
     filename=LOG_PATH,
     level=logging.INFO,
@@ -55,9 +66,117 @@ log = logging.getLogger("nowplaying")
 
 _agy_warned = False
 _stop_event = threading.Event()
-_status_text = "Waiting for ESP32-S3..."
+_status_text = "Waiting for ESP32-S3 (USB or Wi-Fi)..."
 _tray_icon = None
 _pending_cmds: list[int] = []
+_pending_wifi_creds: tuple[str, str] | None = None
+_wifi_lock = threading.Lock()
+
+
+def load_config() -> dict:
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_config(cfg: dict):
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+    except Exception as e:
+        log.warning("save_config failed: %s", e)
+
+
+class TransportError(Exception):
+    pass
+
+
+class SerialTransport:
+    def __init__(self, ser: serial.Serial, label: str):
+        self.ser = ser
+        self.label = label
+
+    def write(self, data: bytes):
+        try:
+            self.ser.write(data)
+            self.ser.flush()
+        except serial.SerialException as e:
+            raise TransportError(str(e)) from e
+
+    def read_nonblocking(self) -> bytes:
+        try:
+            n = self.ser.in_waiting
+            return self.ser.read(n) if n > 0 else b""
+        except serial.SerialException as e:
+            raise TransportError(str(e)) from e
+
+    def read_one(self, timeout: float) -> bytes:
+        try:
+            self.ser.timeout = timeout
+            return self.ser.read(1)
+        except serial.SerialException as e:
+            raise TransportError(str(e)) from e
+
+    def close(self):
+        try:
+            self.ser.close()
+        except Exception:
+            pass
+
+
+class TcpTransport:
+    def __init__(self, sock: socket.socket, label: str):
+        self.sock = sock
+        self.label = label
+        self._buf = bytearray()
+
+    def write(self, data: bytes):
+        try:
+            self.sock.sendall(data)
+        except OSError as e:
+            raise TransportError(str(e)) from e
+
+    def read_nonblocking(self) -> bytes:
+        out = bytes(self._buf)
+        self._buf.clear()
+        try:
+            r, _, _ = select.select([self.sock], [], [], 0)
+            if r:
+                chunk = self.sock.recv(256)
+                if not chunk:
+                    raise TransportError("TCP peer closed")
+                out += chunk
+        except OSError as e:
+            raise TransportError(str(e)) from e
+        return out
+
+    def read_one(self, timeout: float) -> bytes:
+        if self._buf:
+            b = bytes(self._buf[:1])
+            del self._buf[:1]
+            return b
+        try:
+            r, _, _ = select.select([self.sock], [], [], timeout)
+            if not r:
+                return b""
+            chunk = self.sock.recv(256)
+            if not chunk:
+                raise TransportError("TCP peer closed")
+            self._buf.extend(chunk)
+            b = bytes(self._buf[:1])
+            del self._buf[:1]
+            return b
+        except OSError as e:
+            raise TransportError(str(e)) from e
+
+    def close(self):
+        try:
+            self.sock.close()
+        except Exception:
+            pass
 
 
 def make_tray_icon(connected: bool) -> Image.Image:
@@ -165,6 +284,71 @@ def read_usage():
     return "\n".join(f"{a}|{b}|{c}" for a, b, c in rows[:4])
 
 
+def read_active_ai() -> tuple[int, str]:
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    active_titles: list[str] = []
+    exe = find_agy()
+    if exe:
+        try:
+            r = subprocess.run(
+                [exe, "conversations", "list", "--limit", "0"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                creationflags=flags,
+            )
+            if r.returncode == 0:
+                for line in r.stdout.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 6 and parts[4].lower() == "active":
+                        idx = line.find("active")
+                        title = line[idx + 6 :].strip() if idx >= 0 else ""
+                        if not title or title == "(untitled)":
+                            title = "Antigravity"
+                        active_titles.append(title)
+        except Exception as e:
+            log.warning("agy conversations list error: %s", e)
+
+    if active_titles:
+        shown = ", ".join(active_titles[:2])
+        if len(active_titles) > 2:
+            shown += f" +{len(active_titles) - 2}"
+        return len(active_titles), f"Active({len(active_titles)}): {shown}"
+
+    known = {
+        "antigravity.exe": "Antigravity",
+        "claude.exe": "Claude",
+        "cursor.exe": "Cursor",
+        "ollama.exe": "Ollama",
+        "lm studio.exe": "LM Studio",
+        "codex.exe": "Codex",
+    }
+    found: list[str] = []
+    try:
+        r = subprocess.run(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=flags,
+        )
+        if r.returncode == 0:
+            seen = set()
+            for line in r.stdout.splitlines():
+                if not line.startswith('"'):
+                    continue
+                name = line.split('"', 2)[1].lower()
+                if name in known and name not in seen:
+                    seen.add(name)
+                    found.append(known[name])
+    except Exception:
+        pass
+
+    if found:
+        return len(found), "Running: " + ", ".join(found[:3])
+    return 0, "AI Idle"
+
+
 def packet(kind: int, payload: bytes) -> bytes:
     return b"\xAA\x55" + bytes([kind]) + struct.pack("<I", len(payload)) + payload
 
@@ -213,6 +397,41 @@ async def handle_cmd(cmd: int, mgr):
     log.info("Touch cmd 0x%02X handled (winsdk=%s)", cmd, ok)
 
 
+def drain_touch_cmds(link):
+    data = link.read_nonblocking()
+    for v in data:
+        if v in (CMD_PREV, CMD_PLAY, CMD_NEXT):
+            _pending_cmds.append(v)
+
+
+def send_packet(link, kind: int, payload: bytes) -> bool:
+    drain_touch_cmds(link)
+    link.write(packet(kind, payload))
+    deadline = time.monotonic() + 0.8
+    while time.monotonic() < deadline:
+        rem = max(0.05, deadline - time.monotonic())
+        b = link.read_one(rem)
+        if not b:
+            break
+        v = b[0]
+        if v == 0x06:
+            return True
+        if v in (CMD_PREV, CMD_PLAY, CMD_NEXT):
+            _pending_cmds.append(v)
+    return False
+
+
+def send_art(link, rgb565: bytes):
+    strip = 26
+    row_bytes = ART * 2
+    for y in range(0, ART, strip):
+        if _stop_event.is_set():
+            return
+        h = min(strip, ART - y)
+        chunk = rgb565[y * row_bytes : (y + h) * row_bytes]
+        send_packet(link, 6, struct.pack("<HH", y, h) + chunk)
+
+
 def candidate_ports():
     ports = list(list_ports.comports())
     esp = [p for p in ports if p.vid == ESPRESSIF_VID]
@@ -226,7 +445,7 @@ def candidate_ports():
     return esp + bridges
 
 
-def open_serial(port: str) -> serial.Serial:
+def open_serial_link(port: str) -> SerialTransport:
     ser = serial.Serial()
     ser.port = port
     ser.baudrate = 115200
@@ -235,133 +454,116 @@ def open_serial(port: str) -> serial.Serial:
     ser.dtr = True
     ser.rts = False
     ser.open()
-    return ser
+    return SerialTransport(ser, port)
 
 
-def drain_touch_cmds(ser: serial.Serial):
-    while ser.in_waiting > 0:
-        b = ser.read(1)
-        if not b:
-            break
-        v = b[0]
-        if v in (CMD_PREV, CMD_PLAY, CMD_NEXT):
-            _pending_cmds.append(v)
+def open_tcp_link(ip: str, port: int = TCP_PORT) -> TcpTransport:
+    sock = socket.create_connection((ip, port), timeout=2.0)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    return TcpTransport(sock, f"WiFi {ip}")
 
 
-def send_packet(ser: serial.Serial, kind: int, payload: bytes) -> bool:
-    drain_touch_cmds(ser)
-    ser.write(packet(kind, payload))
-    ser.flush()
-    deadline = time.monotonic() + 0.6
-    while time.monotonic() < deadline:
-        b = ser.read(1)
-        if not b:
-            break
-        v = b[0]
-        if v == 0x06:
-            return True
-        if v in (CMD_PREV, CMD_PLAY, CMD_NEXT):
-            _pending_cmds.append(v)
-    return False
-
-
-def send_art(ser: serial.Serial, rgb565: bytes):
-    strip = 26
-    row_bytes = ART * 2
-    for y in range(0, ART, strip):
-        if _stop_event.is_set():
-            return
-        h = min(strip, ART - y)
-        chunk = rgb565[y * row_bytes : (y + h) * row_bytes]
-        send_packet(ser, 6, struct.pack("<HH", y, h) + chunk)
-
-
-def read_active_ai() -> tuple[int, str]:
-    """Detect active Antigravity conversations (`agy conversations list`) and running AI apps."""
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    active_titles: list[str] = []
-    exe = find_agy()
-    if exe:
-        try:
-            r = subprocess.run(
-                [exe, "conversations", "list", "--limit", "0"],
-                capture_output=True,
-                text=True,
-                timeout=15,
-                creationflags=flags,
-            )
-            if r.returncode == 0:
-                for line in r.stdout.splitlines():
-                    # Columns: ID  SIZE  MODIFIED  STATUS  TITLE
-                    parts = line.split()
-                    if len(parts) >= 6 and parts[4].lower() == "active":
-                        # Extract title after "active"
-                        idx = line.find("active")
-                        title = line[idx + 6 :].strip() if idx >= 0 else ""
-                        if not title or title == "(untitled)":
-                            title = "Antigravity"
-                        active_titles.append(title)
-        except Exception as e:
-            log.warning("agy conversations list error: %s", e)
-
-    if active_titles:
-        shown = ", ".join(active_titles[:2])
-        if len(active_titles) > 2:
-            shown += f" +{len(active_titles) - 2}"
-        return len(active_titles), f"Active({len(active_titles)}): {shown}"
-
-    # Fallback: check running Windows AI desktop/CLI apps
-    known = {
-        "antigravity.exe": "Antigravity",
-        "claude.exe": "Claude",
-        "cursor.exe": "Cursor",
-        "ollama.exe": "Ollama",
-        "lm studio.exe": "LM Studio",
-        "codex.exe": "Codex",
-    }
-    found: list[str] = []
+def discover_wifi_ip(timeout: float = 1.5) -> str | None:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        r = subprocess.run(
-            ["tasklist", "/FO", "CSV", "/NH"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            creationflags=flags,
-        )
-        if r.returncode == 0:
-            seen = set()
-            for line in r.stdout.splitlines():
-                if not line.startswith('"'):
-                    continue
-                name = line.split('"', 2)[1].lower()
-                if name in known and name not in seen:
-                    seen.add(name)
-                    found.append(known[name])
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        try:
+            sock.bind(("", UDP_PORT))
+        except OSError:
+            sock.bind(("", 0))
+        try:
+            sock.sendto(b"WHO_IS_NOWPLAYING", ("255.255.255.255", UDP_PORT))
+        except OSError:
+            pass
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not _stop_event.is_set():
+            rem = max(0.05, deadline - time.monotonic())
+            r, _, _ = select.select([sock], [], [], rem)
+            if not r:
+                break
+            data, addr = sock.recvfrom(128)
+            if b"NOWPLAYING_ESP32" in data:
+                return addr[0]
     except Exception:
         pass
+    finally:
+        sock.close()
+    return None
 
+
+def probe_usb():
+    for info in candidate_ports():
+        if _stop_event.is_set():
+            return None
+        try:
+            link = open_serial_link(info.device)
+            for _ in range(3):
+                if send_packet(link, 7, b""):
+                    return link
+            link.close()
+        except Exception:
+            continue
+    return None
+
+
+def probe_wifi(saved_ip: str | None = None):
+    candidates = []
+    found = discover_wifi_ip(1.5)
     if found:
-        return len(found), "Running: " + ", ".join(found[:3])
-    return 0, "AI Idle"
+        candidates.append(found)
+    if saved_ip and saved_ip not in candidates:
+        candidates.append(saved_ip)
+    for ip in candidates:
+        try:
+            link = open_tcp_link(ip, TCP_PORT)
+            if send_packet(link, 7, b""):
+                cfg = load_config()
+                if cfg.get("last_ip") != ip:
+                    cfg["last_ip"] = ip
+                    save_config(cfg)
+                return link
+            link.close()
+        except Exception:
+            continue
+    return None
 
 
-async def run_session(ser: serial.Serial, mgr, port: str):
+async def run_session(link, mgr):
+    global _pending_wifi_creds
     last = None
     was_playing = None
     next_usage = 0.0
     next_active = 0.0
     next_media = 0.0
+    next_ping = time.time() + 10.0
     cached_usage = ""
     cached_active = "@ACTIVE|0|AI Idle"
     last_sent_panel = None
 
     while not _stop_event.is_set():
-        drain_touch_cmds(ser)
+        drain_touch_cmds(link)
         while _pending_cmds:
             cmd = _pending_cmds.pop(0)
             await handle_cmd(cmd, mgr)
 
+        # Send pending Wi-Fi credentials if user configured them in tray menu
+        creds = None
+        with _wifi_lock:
+            if _pending_wifi_creds is not None:
+                creds = _pending_wifi_creds
+                _pending_wifi_creds = None
+        if creds is not None:
+            ssid, pw = creds
+            ok = send_packet(link, 8, f"{ssid}\n{pw}".encode("utf-8"))
+            log.info("Sent Wi-Fi credentials for SSID '%s' (ack=%s)", ssid, ok)
+
         now = time.time()
+        if now >= next_ping:
+            next_ping = now + 10.0
+            if not send_packet(link, 7, b""):
+                raise TransportError("keepalive ping timeout")
+
         panel_dirty = False
         if now >= next_usage:
             next_usage = now + USAGE_EVERY
@@ -380,7 +582,7 @@ async def run_session(ser: serial.Serial, mgr, port: str):
             payload_txt = f"{cached_active}\n{cached_usage}" if cached_usage else cached_active
             if payload_txt != last_sent_panel:
                 last_sent_panel = payload_txt
-                send_packet(ser, 4, payload_txt.encode("utf-8"))
+                send_packet(link, 4, payload_txt.encode("utf-8"))
 
         if now >= next_media:
             next_media = now + 0.5
@@ -388,88 +590,122 @@ async def run_session(ser: serial.Serial, mgr, port: str):
             is_playing = bool(s and s.get_playback_info().playback_status == 4)
             if is_playing != was_playing:
                 was_playing = is_playing
-                send_packet(ser, 5, bytes([1 if is_playing else 0]))
+                send_packet(link, 5, bytes([1 if is_playing else 0]))
                 last = None
                 if not is_playing:
-                    set_status(f"Connected ({port}) - AI Usage", connected=True)
+                    set_status(f"Connected ({link.label}) - AI Usage", connected=True)
             if s and is_playing:
                 p = await s.try_get_media_properties_async()
                 key = (p.title, p.artist)
                 if key != last:
                     last = key
                     set_status(f"{p.title} - {p.artist}", connected=True)
-                    send_packet(ser, 1, f"{p.title}\n{p.artist}".encode("utf-8"))
+                    send_packet(link, 1, f"{p.title}\n{p.artist}".encode("utf-8"))
                     try:
                         art = to_rgb565(await read_thumb(p.thumbnail))
-                        send_art(ser, art)
+                        send_art(link, art)
                     except Exception:
-                        send_packet(ser, 3, b"")
+                        send_packet(link, 3, b"")
         await asyncio.sleep(0.05)
 
 
-def probe_port(port: str):
-    ser = open_serial(port)
-    for _ in range(3):
-        if send_packet(ser, 7, b""):
-            return ser
-    ser.close()
-    return None
-
-
-async def worker_main(fixed_port: str | None):
+async def worker_main(fixed_target: str | None):
     mgr = await Manager.request_async()
     waiting_logged = False
     while not _stop_event.is_set():
-        ser = None
-        port = None
-        if fixed_port:
-            port = fixed_port
+        link = None
+        if fixed_target:
             try:
-                ser = open_serial(port)
-                send_packet(ser, 7, b"")
-            except serial.SerialException as e:
-                log.warning("Cannot open %s: %s", port, e)
-                ser = None
+                if fixed_target.upper().startswith("COM") or fixed_target.startswith("/dev/"):
+                    link = open_serial_link(fixed_target)
+                else:
+                    link = open_tcp_link(fixed_target, TCP_PORT)
+                send_packet(link, 7, b"")
+            except Exception as e:
+                log.warning("Cannot connect to %s: %s", fixed_target, e)
+                if link:
+                    link.close()
+                link = None
         else:
-            for info in candidate_ports():
-                if _stop_event.is_set():
-                    return
-                try:
-                    s = probe_port(info.device)
-                    if s is not None:
-                        ser = s
-                        port = info.device
-                        break
-                except serial.SerialException:
-                    continue
-        if ser is None:
+            link = await asyncio.to_thread(probe_usb)
+            if link is None:
+                saved_ip = load_config().get("last_ip")
+                link = await asyncio.to_thread(probe_wifi, saved_ip)
+
+        if link is None:
             if not waiting_logged:
-                set_status("Waiting for ESP32-S3...", connected=False)
+                set_status("Waiting for ESP32-S3 (USB or Wi-Fi)...", connected=False)
                 waiting_logged = True
             await asyncio.sleep(2)
             continue
+
         waiting_logged = False
-        set_status(f"Connected ({port})", connected=True)
+        set_status(f"Connected ({link.label})", connected=True)
         try:
-            await run_session(ser, mgr, port)
-        except serial.SerialException as e:
-            set_status(f"Disconnected ({port}), reconnecting...", connected=False)
-            log.warning("Serial disconnected: %s", e)
+            await run_session(link, mgr)
+        except TransportError as e:
+            set_status(f"Disconnected ({link.label}), reconnecting...", connected=False)
+            log.warning("Disconnected: %s", e)
         except Exception as e:
             log.exception("Worker error: %s", e)
         finally:
-            try:
-                ser.close()
-            except Exception:
-                pass
+            link.close()
         await asyncio.sleep(2)
 
 
-def run_tray(fixed_port: str | None):
+def open_wifi_dialog():
+    def _ui():
+        root = tk.Tk()
+        root.title("ESP32 Wi-Fi Setup")
+        root.resizable(False, False)
+        root.attributes("-topmost", True)
+
+        cfg = load_config()
+        tk.Label(root, text="Wi-Fi SSID (2.4 GHz):").grid(row=0, column=0, padx=10, pady=(12, 4), sticky="w")
+        ssid_var = tk.StringVar(value=cfg.get("ssid", ""))
+        e_ssid = tk.Entry(root, textvariable=ssid_var, width=28)
+        e_ssid.grid(row=0, column=1, padx=10, pady=(12, 4))
+
+        tk.Label(root, text="Password:").grid(row=1, column=0, padx=10, pady=4, sticky="w")
+        pass_var = tk.StringVar()
+        e_pass = tk.Entry(root, textvariable=pass_var, width=28, show="*")
+        e_pass.grid(row=1, column=1, padx=10, pady=4)
+
+        def on_save():
+            ssid = ssid_var.get().strip()
+            pw = pass_var.get()
+            if not ssid:
+                messagebox.showwarning("Missing SSID", "Please enter a Wi-Fi name.", parent=root)
+                return
+            cfg["ssid"] = ssid
+            save_config(cfg)
+            global _pending_wifi_creds
+            with _wifi_lock:
+                _pending_wifi_creds = (ssid, pw)
+            messagebox.showinfo(
+                "Wi-Fi Sent",
+                f"Credentials for '{ssid}' queued.\nOnce ESP32 connects, you can unplug USB!",
+                parent=root,
+            )
+            root.destroy()
+
+        tk.Button(root, text="Save & Send to ESP32", command=on_save, width=22).grid(
+            row=2, column=0, columnspan=2, pady=(8, 12)
+        )
+        e_ssid.focus_set()
+        root.mainloop()
+
+    threading.Thread(target=_ui, daemon=True).start()
+
+
+def run_tray(fixed_target: str | None):
     global _tray_icon
 
-    t = threading.Thread(target=lambda: asyncio.run(worker_main(fixed_port)), daemon=True)
+    t = threading.Thread(target=lambda: asyncio.run(worker_main(fixed_target)), daemon=True)
     t.start()
+
+    def on_set_wifi(icon, item):
+        open_wifi_dialog()
 
     def on_open_log(icon, item):
         try:
@@ -484,6 +720,7 @@ def run_tray(fixed_port: str | None):
     menu = pystray.Menu(
         pystray.MenuItem(lambda item: _status_text, None, enabled=False),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Set ESP32 Wi-Fi...", on_set_wifi),
         pystray.MenuItem("Open Log", on_open_log),
         pystray.MenuItem("Quit", on_quit),
     )
