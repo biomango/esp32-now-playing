@@ -33,8 +33,8 @@
 #include <XPowersLib.h>
 #include "pin_config.h"
 
-#define ART 234
-#define ART_CENTER 117
+#define ART 200
+#define ART_CENTER 100
 #define CENTER 233
 #define RADIUS 231
 #define BAND_Y0 248
@@ -60,7 +60,7 @@ Arduino_CO5300 *panel = new Arduino_CO5300(
   bus, LCD_RESET, LCD_ROTATION, LCD_WIDTH, LCD_HEIGHT, 6, 0, 0, 0);
 
 // Doble framebuffer en PSRAM: mientras Core 0 envia uno por QSPI DMA,
-// Core 1 ya renderiza el siguiente frame en el otro (~35-40 FPS).
+// Core 1 ya renderiza el siguiente frame en el otro (~40-45 FPS).
 Arduino_Canvas *gfx0 = new Arduino_Canvas(LCD_WIDTH, LCD_HEIGHT, panel);
 Arduino_Canvas *gfx1 = new Arduino_Canvas(LCD_WIDTH, LCD_HEIGHT, panel);
 Arduino_Canvas *gfx = gfx0;
@@ -77,12 +77,15 @@ static bool wifiWasConnected = false;
 static uint32_t lastBeaconMs = 0;
 static Stream *activeLink = &Serial;
 
+// artBuf (200x200 = 80 KB) vive en SRAM interna para no competir con el bus PSRAM de QSPI DMA
 static uint16_t *artBuf = nullptr;
+static uint16_t lineBuf[LCD_WIDTH];
 static int16_t circleX0[LCD_HEIGHT], circleX1[LCD_HEIGHT];
 static bool hasArt = false;
 static bool playing = false;
-static String curTitle;
-static String curArtist;
+static String curTitle, curArtist;
+static String fitTitle, fitArtist;
+static int titleX = 36, artistX = 36;
 static String usageTxt;  // ultimo informe de cuota recibido
 static float angleDeg = 0.0f;
 static uint32_t lastRotMs = 0;
@@ -123,38 +126,35 @@ static void submitFlush(Arduino_Canvas *c) {
   }
 }
 
+// Rotacion en SRAM interna -> burst memcpy a PSRAM (~8-10 ms por frame)
 static void renderRotated(uint16_t *fb, int32_t ca, int32_t sa) {
   const int32_t cFixed = (ART_CENTER << 16) + 32768;
-  // Bloques 16x16 con textura 234x234: cada bloque cabe en cache L1
-  for (int ty = 0; ty < LCD_HEIGHT; ty += 16) {
-    int tyEnd = min(ty + 16, LCD_HEIGHT);
-    for (int tx = 0; tx < LCD_WIDTH; tx += 16) {
-      int txEnd = min(tx + 16, LCD_WIDTH);
-      for (int y = ty; y < tyEnd; y++) {
-        int x0 = max(tx, (int)circleX0[y]);
-        int x1 = min(txEnd - 1, (int)circleX1[y]);
-        if (x0 > x1) continue;
-        uint16_t *row = fb + y * LCD_WIDTH;
-        int dy = y - CENTER;
-        int dx0 = x0 - CENTER;
-        int32_t u = cFixed + dx0 * ca - dy * sa;
-        int32_t v = cFixed + dx0 * sa + dy * ca;
-        if (y >= BAND_Y0 && y < BAND_Y1) {
-          for (int x = x0; x <= x1; x++) {
-            uint16_t px = artBuf[(v >> 16) * ART + (u >> 16)];
-            row[x] = (px >> 2) & 0x39E7;
-            u += ca;
-            v += sa;
-          }
-        } else {
-          for (int x = x0; x <= x1; x++) {
-            row[x] = artBuf[(v >> 16) * ART + (u >> 16)];
-            u += ca;
-            v += sa;
-          }
-        }
+  const uint16_t *src = artBuf;
+  for (int y = 0; y < LCD_HEIGHT; y++) {
+    int x0 = circleX0[y];
+    int x1 = circleX1[y];
+    if (x0 > x1) continue;
+    int dy = y - CENTER;
+    int dx0 = x0 - CENTER;
+    int32_t u = cFixed + dx0 * ca - dy * sa;
+    int32_t v = cFixed + dx0 * sa + dy * ca;
+    uint16_t *dst = lineBuf + x0;
+    int count = x1 - x0 + 1;
+    if (y >= BAND_Y0 && y < BAND_Y1) {
+      for (int i = 0; i < count; i++) {
+        uint16_t px = src[(v >> 16) * ART + (u >> 16)];
+        dst[i] = (px >> 2) & 0x39E7;
+        u += ca;
+        v += sa;
+      }
+    } else {
+      for (int i = 0; i < count; i++) {
+        dst[i] = src[(v >> 16) * ART + (u >> 16)];
+        u += ca;
+        v += sa;
       }
     }
+    memcpy(fb + y * LCD_WIDTH + x0, dst, count * sizeof(uint16_t));
   }
 }
 
@@ -188,6 +188,20 @@ static String fitText(const String &s, int maxW) {
     if ((int)w <= maxW) return cand;
   }
   return "";
+}
+
+static void cacheMusicText() {
+  int16_t x1, y1; uint16_t w, h;
+  gfx->setFont(u8g2_font_wqy16_t_gb2312);
+  gfx->setTextSize(2);
+  fitTitle = fitText(curTitle, 390);
+  gfx->getTextBounds(fitTitle.c_str(), 0, 0, &x1, &y1, &w, &h);
+  titleX = max(36, (LCD_WIDTH - (int)w) / 2);
+
+  gfx->setTextSize(1);
+  fitArtist = fitText(curArtist, 360);
+  gfx->getTextBounds(fitArtist.c_str(), 0, 0, &x1, &y1, &w, &h);
+  artistX = max(36, (LCD_WIDTH - (int)w) / 2);
 }
 
 static void drawCentered(const String &s, int y, uint16_t color, int maxW = 360) {
@@ -228,11 +242,15 @@ static void drawControls(int cy, bool isPlaying) {
 }
 
 static void drawTitleOverlay() {
-  gfx->setFont(u8g2_font_wqy16_t_gb2312);  // latin + chino/japones (UTF-8)
+  gfx->setFont(u8g2_font_wqy16_t_gb2312);
   gfx->setTextSize(2);
-  drawCentered(curTitle, 294, RGB565_WHITE, 390);
+  gfx->setTextColor(RGB565_WHITE);
+  gfx->setCursor(titleX, 294);
+  gfx->print(fitTitle);
   gfx->setTextSize(1);
-  drawCentered(curArtist, 330, 0xCE79, 360);
+  gfx->setTextColor(0xCE79);
+  gfx->setCursor(artistX, 330);
+  gfx->print(fitArtist);
   drawControls(BTN_MUSIC_Y, true);
 }
 
@@ -323,6 +341,8 @@ static void usageDraw() {
     int a = ln.indexOf('|'), b = ln.indexOf('|', a + 1);
     if (a < 0) continue;
     String label = ln.substring(0, a);
+    bool isConsuming = label.startsWith("*");
+    if (isConsuming) label = label.substring(1);
     int pct = (b < 0 ? ln.substring(a + 1) : ln.substring(a + 1, b)).toInt();
     String reset = b < 0 ? "" : ln.substring(b + 1);
     pct = constrain(pct, 0, 100);
@@ -330,7 +350,10 @@ static void usageDraw() {
 
     gfx->setFont(u8g2_font_helvB14_tr);
     gfx->setTextSize(1);
-    gfx->setTextColor(RGB565_WHITE);
+    gfx->setTextColor(isConsuming ? 0x07FF : RGB565_WHITE);
+    if (isConsuming) {
+      gfx->fillCircle(68, y - 5, 4, 0x07FF);
+    }
     gfx->setCursor(78, y);
     gfx->print(label.substring(0, 22));
     String ps = String(pct) + "%";
@@ -339,7 +362,7 @@ static void usageDraw() {
     gfx->setCursor(388 - (int)w, y);
     gfx->print(ps);
 
-    gfx->drawRoundRect(78, y + 6, 310, 13, 5, 0x4208);
+    gfx->drawRoundRect(78, y + 6, 310, 13, 5, isConsuming ? 0x07FF : 0x4208);
     int fillW = 310 * pct / 100;
     if (fillW > 2) gfx->fillRoundRect(78, y + 6, fillW, 13, 5, col);
 
@@ -520,6 +543,7 @@ static void handleStream(Stream *link) {
     int nl = s.indexOf('\n');
     curTitle = nl < 0 ? s : s.substring(0, nl);
     curArtist = nl < 0 ? "" : s.substring(nl + 1);
+    cacheMusicText();
     if (playing) renderMusicFrame();
     link->write(0x06);
   } else if (type == 6 && len >= 4) {
@@ -615,7 +639,8 @@ void setup() {
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);
 
-  artBuf = (uint16_t *)ps_malloc((size_t)ART * ART * sizeof(uint16_t));
+  artBuf = (uint16_t *)heap_caps_malloc((size_t)ART * ART * sizeof(uint16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!artBuf) artBuf = (uint16_t *)ps_malloc((size_t)ART * ART * sizeof(uint16_t));
   for (int y = 0; y < LCD_HEIGHT; y++) {
     int dy = y - CENTER;
     int r2 = RADIUS * RADIUS - dy * dy;
@@ -681,7 +706,7 @@ void loop() {
   if (playing && hasArt) {
     uint32_t now = millis();
     uint32_t dt = now - lastRotMs;
-    if (dt >= 12) {
+    if (dt > 0) {
       if (dt > 200) dt = 200;
       lastRotMs = now;
       angleDeg += dt * 0.018f;

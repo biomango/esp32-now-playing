@@ -34,8 +34,8 @@ from winsdk.windows.media.control import (
 )
 from winsdk.windows.storage.streams import Buffer, InputStreamOptions
 
-ART = 234
-USAGE_EVERY = 60  # seconds between `agy usage --json` polls
+ART = 200
+USAGE_EVERY = 20  # seconds between `agy usage --json` polls
 ESPRESSIF_VID = 0x303A
 BRIDGE_VIDS = {0x10C4, 0x1A86, 0x0403}  # CP210x, CH340/CH343, FTDI
 
@@ -235,8 +235,14 @@ def _fmt_reset(iso_str: str) -> str:
         return iso_str
 
 
-def parse_usage_json(data: dict) -> list[tuple[str, int, str]]:
+_prev_fracs: dict[str, float] = {}
+_consuming_group: str | None = None
+_consuming_until: float = 0.0
+
+
+def parse_usage_json(data: dict) -> tuple[list[tuple[str, int, str, str]], dict[str, float]]:
     rows = []
+    fracs: dict[str, float] = {}
     groups = data.get("command", {}).get("data", {}).get("groups")
     if isinstance(groups, list):
         for g in groups:
@@ -249,18 +255,20 @@ def parse_usage_json(data: dict) -> list[tuple[str, int, str]]:
                 if isinstance(frac, (int, float)):
                     pct = max(0, min(100, round(frac * 100)))
                     reset = _fmt_reset(str(b.get("reset_time", "")))
-                    rows.append((f"{gname} ({win_lbl})".strip(), pct, reset))
-    return rows
+                    rows.append((f"{gname} ({win_lbl})".strip(), pct, reset, gname))
+                    key = f"{gname}:{win}"
+                    fracs[key] = float(frac)
+    return rows, fracs
 
 
-def read_usage():
-    global _agy_warned
+def read_usage() -> tuple[str | None, str | None]:
+    global _agy_warned, _consuming_group, _consuming_until
     exe = find_agy()
     if not exe:
         if not _agy_warned:
             log.info("AI usage: 'agy' CLI not found.")
             _agy_warned = True
-        return None
+        return None, None
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     r = subprocess.run(
         [exe, "usage", "--json"],
@@ -271,20 +279,43 @@ def read_usage():
     )
     if r.returncode != 0:
         log.warning("agy usage failed: %s", (r.stderr or r.stdout)[:200].strip())
-        return None
+        return None, None
     try:
         data = json.loads(r.stdout)
     except json.JSONDecodeError:
         log.warning("agy usage non-JSON: %s", r.stdout[:200])
-        return None
-    rows = parse_usage_json(data)
+        return None, None
+    rows, fracs = parse_usage_json(data)
     if not rows:
         log.warning("agy usage unrecognized schema: %s", r.stdout[:400])
-        return None
-    return "\n".join(f"{a}|{b}|{c}" for a, b, c in rows[:4])
+        return None, None
+
+    now = time.time()
+    dropped_group = None
+    max_drop = 1e-7
+    for key, val in fracs.items():
+        prev = _prev_fracs.get(key)
+        if prev is not None and (prev - val) > max_drop:
+            max_drop = prev - val
+            dropped_group = key.split(":", 1)[0]
+    _prev_fracs.update(fracs)
+
+    if dropped_group:
+        _consuming_group = dropped_group
+        _consuming_until = now + 120.0
+        log.info("Detected quota consumption on group: %s", dropped_group)
+    elif now >= _consuming_until:
+        _consuming_group = None
+
+    active_grp = _consuming_group
+    lines = []
+    for label, pct, reset, gname in rows[:4]:
+        prefix = "*" if (active_grp and gname == active_grp) else ""
+        lines.append(f"{prefix}{label}|{pct}|{reset}")
+    return "\n".join(lines), active_grp
 
 
-def read_active_ai() -> tuple[int, str]:
+def read_active_ai(consuming_group: str | None = None) -> tuple[int, str]:
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     active_titles: list[str] = []
     exe = find_agy()
@@ -308,6 +339,11 @@ def read_active_ai() -> tuple[int, str]:
                         active_titles.append(title)
         except Exception as e:
             log.warning("agy conversations list error: %s", e)
+
+    if consuming_group:
+        if active_titles:
+            return max(1, len(active_titles)), f"Using {consuming_group}: {active_titles[0]}"
+        return 1, f"Using {consuming_group}"
 
     if active_titles:
         shown = ", ".join(active_titles[:2])
@@ -422,7 +458,7 @@ def send_packet(link, kind: int, payload: bytes) -> bool:
 
 
 def send_art(link, rgb565: bytes):
-    strip = 26
+    strip = 25
     row_bytes = ART * 2
     for y in range(0, ART, strip):
         if _stop_event.is_set():
@@ -538,6 +574,7 @@ async def run_session(link, mgr):
     next_media = 0.0
     next_ping = time.time() + 10.0
     cached_usage = ""
+    cached_consuming = None
     cached_active = "@ACTIVE|0|AI Idle"
     last_sent_panel = None
 
@@ -567,14 +604,16 @@ async def run_session(link, mgr):
         panel_dirty = False
         if now >= next_usage:
             next_usage = now + USAGE_EVERY
-            usage = await asyncio.to_thread(read_usage)
+            usage, consuming_grp = await asyncio.to_thread(read_usage)
             if usage:
                 cached_usage = usage
+                cached_consuming = consuming_grp
                 panel_dirty = True
+                next_active = 0.0  # refresh active line immediately with consuming group
 
         if now >= next_active:
             next_active = now + 10.0
-            cnt, info = await asyncio.to_thread(read_active_ai)
+            cnt, info = await asyncio.to_thread(read_active_ai, cached_consuming)
             cached_active = f"@ACTIVE|{cnt}|{info}"
             panel_dirty = True
 
