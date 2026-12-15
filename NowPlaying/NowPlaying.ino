@@ -1,30 +1,51 @@
 // NowPlaying: muestra en la pantalla CO5300 (Waveshare ESP32-S3-AMOLED-1.75)
-// la cancion que suena en el PC: portada + titulo + artista.
-// Usa los mismos pines y driver que TamaPoke (../pin_config.h).
+// la cancion que suena en el PC: portada 466x466 giratoria + titulo + artista
+// + controles tactiles (anterior / pausa / siguiente). Cuando no suena musica,
+// muestra la cuota de Antigravity / Gemini.
 //
-// Arduino IDE: Placa ESP32S3 Dev Module, "USB CDC On Boot: Enabled", PSRAM: OPI.
-// Libreria: "GFX Library for Arduino" (moononournation).
+// Arduino IDE: Placa ESP32S3 Dev Module, USB Mode: Hardware CDC and JTAG,
+// "USB CDC On Boot: Enabled", PSRAM: OPI.
+// Librerias: "GFX Library for Arduino", U8g2, XPowersLib, SensorLib.
 //
-// Protocolo por USB serie (115200 da igual, es USB CDC):
+// Protocolo por USB serie (PC -> ESP32):
 //   0xAA 0x55 | tipo (1 byte) | largo uint32 LE | payload
 //   tipo 1: texto UTF-8 "titulo\nartista"
-//   tipo 2: portada ART x ART pixeles RGB565 little-endian (sin comprimir)
 //   tipo 3: borrar portada (no hay caratula)
-//   tipo 4: uso de cuota IA, UTF-8, una linea por limite: "etiqueta|porcentaje_restante|reinicio"
+//   tipo 4: uso de cuota IA, UTF-8, una linea por limite: "etiqueta|porcentaje|reinicio"
 //   tipo 5: estado de musica, 1 byte: 1 = suena, 0 = no suena (entonces se ve la cuota)
+//   tipo 6: franja de portada: uint16 y, uint16 h, ART * h * 2 bytes RGB565 LE
+//   tipo 7: ping (len 0)
+//
+// Protocolo ESP32 -> PC (1 byte):
+//   0x06: ACK
+//   0x11: Anterior (Previous)
+//   0x12: Reproducir / Pausar (Play/Pause)
+//   0x13: Siguiente (Next)
 #include <math.h>
 #include <Arduino_GFX_Library.h>
 #include <U8g2lib.h>  // solo se usan las fuentes u8g2_font_*
 #include <Wire.h>
 #define XPOWERS_CHIP_AXP2101
 #include <XPowersLib.h>
+#include "TouchDrvCSTXXX.hpp"
 #include "pin_config.h"
 
 #define ART 466
 #define CENTER 233
 #define RADIUS 231
-#define BAND_Y0 316
-#define BAND_Y1 404
+#define BAND_Y0 248
+#define BAND_Y1 430
+
+// Botones tactiles de control de reproduccion
+#define BTN_PREV_X 136
+#define BTN_PLAY_X 233
+#define BTN_NEXT_X 330
+#define BTN_MUSIC_Y 382
+#define BTN_IDLE_Y  412
+
+#define CMD_PREV 0x11
+#define CMD_PLAY 0x12
+#define CMD_NEXT 0x13
 
 Arduino_DataBus *bus = new Arduino_ESP32QSPI(
   LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3);
@@ -32,6 +53,13 @@ Arduino_CO5300 *panel = new Arduino_CO5300(
   bus, LCD_RESET, LCD_ROTATION, LCD_WIDTH, LCD_HEIGHT, 6, 0, 0, 0);
 
 Arduino_Canvas *gfx = new Arduino_Canvas(LCD_WIDTH, LCD_HEIGHT, panel);
+
+// Tactil: H0175Y003AMT003 usa CST820 (0x15); panel original Waveshare usa CST9217 (0x5A).
+TouchDrvCST816  touchCst820;
+TouchDrvCST92xx touchCst9217;
+TouchDrvInterface *touch = nullptr;
+static uint8_t gTouchAddr = TOUCH_ADDR_CST820;
+static bool gTouchIsCst820 = false;
 
 static uint16_t *artBuf = nullptr;
 static int16_t circleX0[ART], circleX1[ART];
@@ -42,6 +70,10 @@ static String curArtist;
 static String usageTxt;  // ultimo informe de cuota recibido
 static float angleDeg = 0.0f;
 static uint32_t lastRotMs = 0;
+
+// Feedback visual al tocar un boton (0=ninguno, 1=prev, 2=play, 3=next)
+static uint8_t activeBtn = 0;
+static uint32_t activeBtnUntil = 0;
 
 // Worker en Core 0 para rotar la mitad superior en paralelo con Core 1
 static SemaphoreHandle_t semStart = nullptr;
@@ -108,21 +140,67 @@ static bool readN(uint8_t *dst, size_t n) {
   return true;
 }
 
-static void drawCentered(const String &s, int y, uint16_t color) {
+// Trunca una cadena UTF-8 para que no supere maxW pixeles.
+static String fitText(const String &s, int maxW) {
+  int16_t x1, y1; uint16_t w, h;
+  gfx->getTextBounds(s.c_str(), 0, 0, &x1, &y1, &w, &h);
+  if ((int)w <= maxW) return s;
+  int len = s.length();
+  while (len > 0) {
+    // retroceder un caracter UTF-8 completo
+    len--;
+    while (len > 0 && ((uint8_t)s[len] & 0xC0) == 0x80) len--;
+    String cand = s.substring(0, len) + "...";
+    gfx->getTextBounds(cand.c_str(), 0, 0, &x1, &y1, &w, &h);
+    if ((int)w <= maxW) return cand;
+  }
+  return "";
+}
+
+static void drawCentered(const String &s, int y, uint16_t color, int maxW = 360) {
+  String t = fitText(s, maxW);
   int16_t x1, y1; uint16_t w, h;
   gfx->setTextColor(color);
-  gfx->getTextBounds(s.c_str(), 0, 0, &x1, &y1, &w, &h);
+  gfx->getTextBounds(t.c_str(), 0, 0, &x1, &y1, &w, &h);
   int x = (LCD_WIDTH - (int)w) / 2;
-  if (x < 56) x = 56;  // pantalla redonda: no pegar al borde
+  if (x < 36) x = 36;
   gfx->setCursor(x, y);
-  gfx->print(s);
+  gfx->print(t);
+}
+
+static void drawControls(int cy, bool isPlaying) {
+  uint8_t hi = (millis() < activeBtnUntil) ? activeBtn : 0;
+  uint16_t cPrev = (hi == 1) ? 0x07FF : RGB565_WHITE;
+  uint16_t cPlay = (hi == 2) ? 0x07FF : RGB565_WHITE;
+  uint16_t cNext = (hi == 3) ? 0x07FF : RGB565_WHITE;
+
+  // Previous (|<)
+  gfx->fillRect(BTN_PREV_X - 16, cy - 12, 4, 24, cPrev);
+  gfx->fillTriangle(BTN_PREV_X - 10, cy, BTN_PREV_X + 12, cy - 12, BTN_PREV_X + 12, cy + 12, cPrev);
+
+  // Play / Pause circle
+  int r = isPlaying ? 28 : 24;
+  gfx->drawCircle(BTN_PLAY_X, cy, r, cPlay);
+  gfx->drawCircle(BTN_PLAY_X, cy, r - 1, cPlay);
+  if (isPlaying) {
+    gfx->fillRect(BTN_PLAY_X - 9, cy - 11, 6, 22, cPlay);
+    gfx->fillRect(BTN_PLAY_X + 3, cy - 11, 6, 22, cPlay);
+  } else {
+    gfx->fillTriangle(BTN_PLAY_X - 7, cy - 11, BTN_PLAY_X - 7, cy + 11, BTN_PLAY_X + 12, cy, cPlay);
+  }
+
+  // Next (>|)
+  gfx->fillTriangle(BTN_NEXT_X - 12, cy - 12, BTN_NEXT_X - 12, cy + 12, BTN_NEXT_X + 10, cy, cNext);
+  gfx->fillRect(BTN_NEXT_X + 12, cy - 12, 4, 24, cNext);
 }
 
 static void drawTitleOverlay() {
-  gfx->setFont(u8g2_font_wqy16_t_gb2312);  // latin + chino (UTF-8)
+  gfx->setFont(u8g2_font_wqy16_t_gb2312);  // latin + chino/japones (UTF-8)
+  gfx->setTextSize(2);
+  drawCentered(curTitle, 294, RGB565_WHITE, 390);
   gfx->setTextSize(1);
-  drawCentered(curTitle.substring(0, 40), 354, RGB565_WHITE);
-  drawCentered(curArtist.substring(0, 40), 386, 0xCE79);
+  drawCentered(curArtist, 330, 0xCE79, 360);
+  drawControls(BTN_MUSIC_Y, true);
 }
 
 // Dibuja la portada 466x466 rotada en el framebuffer circular con franja oscura para el texto.
@@ -152,26 +230,24 @@ static void renderMusicFrame() {
     renderHalf(fb, 0, ART, ca, sa);
   }
 
-  // Centro estilo disco de vinilo
-  gfx->fillCircle(CENTER, CENTER, 14, RGB565_BLACK);
-  gfx->drawCircle(CENTER, CENTER, 15, 0x4208);
-
   drawTitleOverlay();
   gfx->flush();
 }
 
-// Pantalla de cuota IA (cuando no suena musica): hasta 5 filas con barra.
+// Pantalla de cuota IA (cuando no suena musica): hasta 4 filas con barra + controles abajo.
 static void usageDraw() {
   gfx->fillScreen(RGB565_BLACK);
-  gfx->setFont(u8g2_font_wqy16_t_gb2312);
+  gfx->setFont(u8g2_font_helvB18_tr);
   gfx->setTextSize(1);
-  drawCentered("AI Usage", 80, 0x7BEF);
+  drawCentered("AI Usage", 72, 0x7BEF, 300);
   if (usageTxt.length() == 0) {
-    drawCentered("Waiting for data...", LCD_HEIGHT / 2, 0x7BEF);
+    gfx->setFont(u8g2_font_helvB14_tr);
+    drawCentered("Waiting for data...", 225, 0x7BEF, 340);
+    drawControls(BTN_IDLE_Y, false);
     return;
   }
-  int y = 125, pos = 0, rows = 0;
-  while (pos < (int)usageTxt.length() && rows < 5) {
+  int y = 114, pos = 0, rows = 0;
+  while (pos < (int)usageTxt.length() && rows < 4) {
     int nl = usageTxt.indexOf('\n', pos);
     if (nl < 0) nl = usageTxt.length();
     String ln = usageTxt.substring(pos, nl);
@@ -183,23 +259,112 @@ static void usageDraw() {
     String reset = b < 0 ? "" : ln.substring(b + 1);
     pct = constrain(pct, 0, 100);
     uint16_t col = pct > 50 ? 0x07E0 : (pct > 20 ? 0xFFE0 : 0xF800);
+
+    gfx->setFont(u8g2_font_helvB14_tr);
+    gfx->setTextSize(1);
     gfx->setTextColor(RGB565_WHITE);
-    gfx->setCursor(90, y);
+    gfx->setCursor(78, y);
     gfx->print(label.substring(0, 22));
     String ps = String(pct) + "%";
-    gfx->setCursor(376 - 8 * ps.length(), y);
+    int16_t x1, y1; uint16_t w, h;
+    gfx->getTextBounds(ps.c_str(), 0, 0, &x1, &y1, &w, &h);
+    gfx->setCursor(388 - (int)w, y);
     gfx->print(ps);
-    gfx->drawRoundRect(90, y + 8, 286, 12, 5, 0x4208);
-    gfx->fillRoundRect(90, y + 8, 286 * pct / 100, 12, 5, col);
-    gfx->setTextColor(0x7BEF);
-    gfx->setCursor(90, y + 40);
+
+    gfx->drawRoundRect(78, y + 7, 310, 14, 5, 0x4208);
+    int fillW = 310 * pct / 100;
+    if (fillW > 2) gfx->fillRoundRect(78, y + 7, fillW, 14, 5, col);
+
+    gfx->setFont(u8g2_font_helvR12_tr);
+    gfx->setTextColor(0x9CF3);
+    gfx->setCursor(78, y + 38);
     gfx->print(reset.substring(0, 28));
-    y += 62;
+    y += 66;
     rows++;
   }
+  drawControls(BTN_IDLE_Y, false);
 }
 
 static void usageScreen() { usageDraw(); gfx->flush(); }
+
+static void initTouch() {
+  touchCst820.setPins(TP_RESET, TP_INT);
+  touchCst9217.setPins(TP_RESET, TP_INT);
+  for (int i = 0; i < 3 && !touch; i++) {
+    if (touchCst820.begin(Wire, TOUCH_ADDR_CST820, IIC_SDA, IIC_SCL)) {
+      touch = &touchCst820;
+      gTouchAddr = TOUCH_ADDR_CST820;
+      gTouchIsCst820 = true;
+    } else if (touchCst9217.begin(Wire, TOUCH_ADDR_CST9217, IIC_SDA, IIC_SCL)) {
+      touch = &touchCst9217;
+      gTouchAddr = TOUCH_ADDR_CST9217;
+      gTouchIsCst820 = false;
+    } else {
+      delay(80);
+    }
+  }
+  if (!touch) {
+    Serial.println("NowPlaying: touch not detected");
+    return;
+  }
+  if (gTouchIsCst820) {
+    touchCst820.disableAutoSleep();
+    touch->setMaxCoordinates(LCD_WIDTH, LCD_HEIGHT);
+    touch->setMirrorXY(TOUCH_CST820_MIRROR_X, TOUCH_CST820_MIRROR_Y);
+  } else {
+    pinMode(TP_RESET, OUTPUT);
+    digitalWrite(TP_RESET, LOW);
+    delay(10);
+    digitalWrite(TP_RESET, HIGH);
+    delay(50);
+    touch->setMaxCoordinates(LCD_WIDTH, LCD_HEIGHT);
+    touch->setMirrorXY(TOUCH_CST9217_MIRROR_X, TOUCH_CST9217_MIRROR_Y);
+  }
+  Serial.printf("NowPlaying: touch OK (0x%02X)\n", gTouchAddr);
+}
+
+static void pollTouch() {
+  static uint32_t lastPoll = 0;
+  static uint32_t lastTapMs = 0;
+  static bool wasPressed = false;
+  static uint8_t nackStreak = 0;
+  if (!touch) return;
+  uint32_t now = millis();
+  if (now - lastPoll < 25) return;
+  lastPoll = now;
+
+  int16_t x = 0, y = 0;
+  bool pressed = false;
+  Wire.beginTransmission(gTouchAddr);
+  if (Wire.endTransmission() != 0) {
+    if (!wasPressed || ++nackStreak < 3) return;
+    nackStreak = 0;
+    pressed = false;
+  } else {
+    nackStreak = 0;
+    pressed = touch->getPoint(&x, &y, 1) > 0;
+  }
+
+  if (pressed && !wasPressed && (now - lastTapMs >= 300)) {
+    int minY = playing ? 330 : 365;
+    if (y >= minY) {
+      lastTapMs = now;
+      if (x < 185) {
+        activeBtn = 1;
+        Serial.write(CMD_PREV);
+      } else if (x <= 281) {
+        activeBtn = 2;
+        Serial.write(CMD_PLAY);
+      } else {
+        activeBtn = 3;
+        Serial.write(CMD_NEXT);
+      }
+      activeBtnUntil = now + 180;
+      if (!playing) usageScreen();
+    }
+  }
+  wasPressed = pressed;
+}
 
 // Patron de prueba al arrancar: confirma que el panel y la orientacion estan bien.
 static void bootPattern() {
@@ -207,15 +372,10 @@ static void bootPattern() {
   for (uint16_t c : cols) {
     gfx->fillScreen(c);
     gfx->flush();
-    delay(250);
+    delay(200);
   }
   gfx->fillScreen(RGB565_BLACK);
-  gfx->fillRect(90, 90, 24, 24, RGB565_RED);      // arriba-izq
-  gfx->fillRect(352, 90, 24, 24, RGB565_GREEN);   // arriba-der
-  gfx->fillRect(90, 352, 24, 24, RGB565_BLUE);    // abajo-izq
-  gfx->fillRect(352, 352, 24, 24, RGB565_YELLOW); // abajo-der
   gfx->flush();
-  delay(500);
 }
 
 void setup() {
@@ -261,6 +421,7 @@ void setup() {
   }
   gfx->setUTF8Print(true);
   panel->setBrightness(255);
+  initTouch();
   bootPattern();
   usageScreen();
   Serial.println("NowPlaying: ready");
@@ -342,6 +503,14 @@ void loop() {
       while (len-- && readN(&d, 1)) {}
     }
     return;
+  }
+
+  pollTouch();
+
+  // Quitar highlight del boton tactil en pantalla idle
+  if (!playing && activeBtn && millis() >= activeBtnUntil) {
+    activeBtn = 0;
+    usageScreen();
   }
 
   // Rotacion fluida a velocidad angular constante (~18 deg/s) sin pausa artificial

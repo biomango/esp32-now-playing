@@ -2,3 +2,4 @@ pyserial
 pillow
 numpy
 winsdk
+pystray
