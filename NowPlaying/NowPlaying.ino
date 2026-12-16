@@ -105,6 +105,7 @@ static void flushWorker(void *) {
     xSemaphoreTake(semFlushStart, portMAX_DELAY);
     if (flushTarget) flushTarget->flush();
     xSemaphoreGive(semFlushDone);
+    vTaskDelay(1);  // cede Core 0 a IDLE0 para que nunca salte el Task Watchdog (TWDT)
   }
 }
 
@@ -678,7 +679,7 @@ void setup() {
 
   Wire.begin(IIC_SDA, IIC_SCL);
   Wire.setClock(100000);
-  Wire.setTimeOut(50);
+  Wire.setTimeOut(20);
   XPowersPMU pmu;
   if (pmu.begin(Wire, AXP2101_SLAVE_ADDRESS, IIC_SDA, IIC_SCL)) {
     pmu.setVbusCurrentLimit(XPOWERS_AXP2101_VBUS_CUR_LIM_900MA);
@@ -734,4 +735,5 @@ void loop() {
       renderMusicFrame();
     }
   }
+  delay(1);
 }
