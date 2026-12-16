@@ -1117,6 +1117,27 @@ static void handleStream(Stream *link) {
     link->write(0x06);
     startWifi(ssid, pass);
     if (activePage == PAGE_USAGE) usageScreen();
+  } else if (type == 17 && len < 256) {
+    static char wbuf2[257];
+    if (!readN(link, (uint8_t *)wbuf2, len)) return;
+    wbuf2[len] = 0;
+    link->write(0x06);
+    if (!wifiConfigured) {
+      String s(wbuf2);
+      int nl = s.indexOf('\n');
+      String ssid = (nl < 0) ? s : s.substring(0, nl);
+      String pass = (nl < 0) ? "" : s.substring(nl + 1);
+      if (ssid.length() > 0) {
+        Preferences prefs;
+        if (prefs.begin("npwifi", false)) {
+          prefs.putString("ssid", ssid);
+          prefs.putString("pass", pass);
+          prefs.end();
+        }
+        startWifi(ssid, pass);
+        if (activePage == PAGE_USAGE) usageScreen();
+      }
+    }
   } else {
     uint8_t d;
     while (len-- && readN(link, &d, 1)) {}

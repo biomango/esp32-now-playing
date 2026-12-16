@@ -6,6 +6,7 @@ weather to the ESP32-S3 over USB serial or Wi-Fi TCP, with Auto/Manual screen
 switching, customizable screen carousel, and touch playback controls.
 """
 import asyncio
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from datetime import datetime, timezone
@@ -165,10 +166,90 @@ def load_config() -> dict:
 def save_config(cfg: dict):
     try:
         os.makedirs(CONFIG_DIR, exist_ok=True)
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        tmp = CONFIG_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cfg, f)
+            f.flush()
+        os.replace(tmp, CONFIG_PATH)
     except Exception as e:
         log.warning("save_config failed: %s", e)
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [
+        ("cbData", ctypes.c_uint32),
+        ("pbData", ctypes.POINTER(ctypes.c_char)),
+    ]
+
+
+def _dpapi_protect(text: str) -> str | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        c32 = ctypes.windll.crypt32
+        k32 = ctypes.windll.kernel32
+        c32.CryptProtectData.argtypes = [
+            ctypes.POINTER(_DATA_BLOB),
+            ctypes.c_wchar_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(_DATA_BLOB),
+        ]
+        c32.CryptProtectData.restype = ctypes.c_int
+        k32.LocalFree.argtypes = [ctypes.c_void_p]
+        k32.LocalFree.restype = ctypes.c_void_p
+
+        raw = text.encode("utf-8")
+        buf = ctypes.create_string_buffer(raw, len(raw)) if raw else ctypes.create_string_buffer(1)
+        in_blob = _DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+        out_blob = _DATA_BLOB()
+        if not c32.CryptProtectData(ctypes.byref(in_blob), None, None, None, None, 0x01, ctypes.byref(out_blob)):
+            return None
+        try:
+            enc = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+            return base64.b64encode(enc).decode("ascii")
+        finally:
+            k32.LocalFree(ctypes.cast(out_blob.pbData, ctypes.c_void_p))
+    except Exception:
+        return None
+
+
+def _dpapi_unprotect(b64: str) -> str | None:
+    if sys.platform != "win32" or not b64:
+        return None
+    try:
+        c32 = ctypes.windll.crypt32
+        k32 = ctypes.windll.kernel32
+        c32.CryptUnprotectData.argtypes = [
+            ctypes.POINTER(_DATA_BLOB),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(_DATA_BLOB),
+        ]
+        c32.CryptUnprotectData.restype = ctypes.c_int
+        k32.LocalFree.argtypes = [ctypes.c_void_p]
+        k32.LocalFree.restype = ctypes.c_void_p
+
+        raw = base64.b64decode(b64.encode("ascii"))
+        if not raw:
+            return None
+        buf = ctypes.create_string_buffer(raw, len(raw))
+        in_blob = _DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+        out_blob = _DATA_BLOB()
+        if not c32.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, 0x01, ctypes.byref(out_blob)):
+            return None
+        try:
+            dec = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+            return dec.decode("utf-8")
+        finally:
+            k32.LocalFree(ctypes.cast(out_blob.pbData, ctypes.c_void_p))
+    except Exception:
+        return None
 
 
 def normalize_carousel_interval(val, default: int = 15) -> int:
@@ -1512,44 +1593,22 @@ def _fmt_stock_price(val: float | None, market: str) -> str:
 
 
 def render_stock_page(items: list[dict], page_idx: int, total_pages: int) -> bytes:
-    t = np.linspace(0.0, 1.0, LCD_SIZE)
-    c_top, c_mid, c_bot = (10, 17, 31), (6, 9, 17), (0, 0, 0)
-    grad = np.zeros((LCD_SIZE, LCD_SIZE, 3), dtype=np.float32)
-    for ch in range(3):
-        col = np.interp(t, [0.0, 0.75, 1.0], [c_top[ch], c_mid[ch], c_bot[ch]])
-        grad[:, :, ch] = col[:, None]
-
-    # Bottom darkening for touch controls
-    vig_t = np.clip((np.arange(LCD_SIZE) - 348) / 95.0, 0.0, 1.0)[:, None, None]
-    arr = grad * (1.0 - 0.85 * vig_t)
-    canvas = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGB").convert("RGBA")
-
-    card_layer = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 0))
+    canvas = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 255))
+    badge_layer = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 0))
     chart_layer = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 0))
-    shadow_layer = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 0))
     text_layer = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 0))
 
-    cd = ImageDraw.Draw(card_layer)
+    bd = ImageDraw.Draw(badge_layer)
     chd = ImageDraw.Draw(chart_layer)
-    sd = ImageDraw.Draw(shadow_layer)
     td = ImageDraw.Draw(text_layer)
 
-    f_hdr = _load_font(18, bold=True)
-    f_sym = _load_font(18, bold=True)
-    f_mkt = _load_font(11, bold=True)
-    f_name = _load_font(13, bold=True)
-    f_price = _load_font(20, bold=True)
-    f_prev = _load_font(13, bold=True)
-    f_pct = _load_font(13, bold=True)
-
-    def draw_txt(xy, text, font, fill=(255, 255, 255, 255), shadow_off=(1, 2), shadow_alpha=185):
-        sd.text(
-            (xy[0] + shadow_off[0], xy[1] + shadow_off[1]),
-            text,
-            fill=(0, 0, 0, shadow_alpha),
-            font=font,
-        )
-        td.text(xy, text, fill=fill, font=font)
+    f_hdr = _load_font(20, bold=True)
+    f_sym = _load_font(23, bold=True)
+    f_mkt = _load_font(12, bold=True)
+    f_name = _load_font(16, bold=True)
+    f_price = _load_font(25, bold=True)
+    f_prev = _load_font(16, bold=True)
+    f_pct = _load_font(15, bold=True)
 
     def draw_centered_in_box(layer_draw, box, text, font, fill):
         bx0, by0, bx1, by1 = td.textbbox((0, 0), text, font=font)
@@ -1559,9 +1618,9 @@ def render_stock_page(items: list[dict], page_idx: int, total_pages: int) -> byt
         ty = box[1] + (box[3] - box[1] - th) / 2 - by0
         layer_draw.text((tx, ty), text, fill=fill, font=font)
 
-    hdr = "自選行情" if total_pages <= 1 else f"自選行情  ·  第 {page_idx + 1}/{total_pages} 頁"
+    hdr = "自選行情" if total_pages <= 1 else f"自選行情  ·  {page_idx + 1}/{total_pages}"
     hw = td.textlength(hdr, font=f_hdr)
-    draw_txt(((LCD_SIZE - hw) / 2, 36), hdr, f_hdr, fill=(230, 240, 255, 255))
+    td.text(((LCD_SIZE - hw) / 2, 35), hdr, fill=(220, 232, 248, 255), font=f_hdr)
 
     mkt_meta = {
         "tw": ("台", (29, 78, 216, 255)),
@@ -1571,30 +1630,24 @@ def render_stock_page(items: list[dict], page_idx: int, total_pages: int) -> byt
 
     for idx, q in enumerate(items[:STOCKS_PER_PAGE]):
         x0, x1 = 70, 396
-        y0 = 72 + idx * 69
-        y1 = y0 + 63
+        y0 = 76 + idx * 68
 
-        cd.rounded_rectangle(
-            (x0, y0, x1, y1),
-            radius=18,
-            fill=(255, 255, 255, 24),
-            outline=(255, 255, 255, 68),
-            width=1,
-        )
+        if idx > 0:
+            bd.line((74, y0 - 2, 392, y0 - 2), fill=(44, 50, 62, 255), width=1)
 
-        # Left column: symbol + market tag + Chinese/short name
-        lx = x0 + 14
-        sym_txt = _fit_ttf(td, str(q.get("sym", "")), f_sym, 72)
-        draw_txt((lx, y0 + 7), sym_txt, f_sym, fill=(255, 255, 255, 255))
+        # Left column: large ticker + market badge + large Chinese/short name
+        lx = x0
+        sym_txt = _fit_ttf(td, str(q.get("sym", "")), f_sym, 78)
+        td.text((lx, y0 + 3), sym_txt, fill=(255, 255, 255, 255), font=f_sym)
         sym_w = td.textlength(sym_txt, font=f_sym)
         tag_lbl, tag_col = mkt_meta.get(q.get("market", "us"), ("美", (15, 118, 110, 255)))
         tag_x = lx + sym_w + 5
-        if tag_x + 18 <= x0 + 100:
-            cd.rounded_rectangle((tag_x, y0 + 9, tag_x + 18, y0 + 26), radius=4, fill=tag_col)
-            draw_centered_in_box(td, (tag_x, y0 + 9, tag_x + 18, y0 + 26), tag_lbl, f_mkt, (255, 255, 255, 255))
+        if tag_x + 18 <= 168:
+            bd.rounded_rectangle((tag_x, y0 + 7, tag_x + 18, y0 + 25), radius=4, fill=tag_col)
+            draw_centered_in_box(td, (tag_x, y0 + 7, tag_x + 18, y0 + 25), tag_lbl, f_mkt, (255, 255, 255, 255))
 
-        name_txt = _fit_ttf(td, str(q.get("name", "")), f_name, 86)
-        draw_txt((lx, y0 + 37), name_txt, f_name, fill=(203, 224, 255, 255), shadow_off=(1, 1))
+        name_txt = _fit_ttf(td, str(q.get("name", "")), f_name, 94)
+        td.text((lx, y0 + 36), name_txt, fill=(205, 224, 255, 255), font=f_name)
 
         # Taiwan convention: red up, green down
         pct = q.get("pct")
@@ -1615,7 +1668,7 @@ def render_stock_page(items: list[dict], page_idx: int, total_pages: int) -> byt
         pts = q.get("pts") or []
         prev_val = q.get("prev")
         if len(pts) >= 2:
-            sx, sy, sw, sh = x0 + 104, y0 + 17, 48, 29
+            sx, sy, sw, sh = 170, y0 + 18, 42, 28
             all_vals = list(pts)
             if isinstance(prev_val, (int, float)):
                 all_vals.append(float(prev_val))
@@ -1625,7 +1678,7 @@ def render_stock_page(items: list[dict], page_idx: int, total_pages: int) -> byt
             if isinstance(prev_val, (int, float)):
                 ry = sy + sh - ((float(prev_val) - mn) / sp) * (sh - 6) - 3
                 for dx in range(0, sw, 7):
-                    chd.line((sx + dx, ry, min(sx + sw, sx + dx + 4), ry), fill=(255, 255, 255, 92), width=1)
+                    chd.line((sx + dx, ry, min(sx + sw, sx + dx + 4), ry), fill=(255, 255, 255, 95), width=1)
 
             coords = [
                 (
@@ -1636,28 +1689,27 @@ def render_stock_page(items: list[dict], page_idx: int, total_pages: int) -> byt
             ]
             chd.line(coords, fill=line_col, width=3, joint="curve")
 
-        # Right column: current price (top) + yesterday price & % pill (bottom)
-        rx = x1 - 12
+        # Right column: large current price (top) + yesterday price & % pill (bottom)
+        rx = x1
         price_val = q.get("price")
         prefix = "$" if q.get("currency") == "USD" and price_val is not None else ""
-        price_txt = _fit_ttf(td, f"{prefix}{_fmt_stock_price(price_val, q.get('market', 'us'))}", f_price, 154)
+        price_txt = _fit_ttf(td, f"{prefix}{_fmt_stock_price(price_val, q.get('market', 'us'))}", f_price, 176)
         pw_txt = td.textlength(price_txt, font=f_price)
-        draw_txt((rx - pw_txt, y0 + 6), price_txt, f_price, fill=(255, 255, 255, 255))
+        td.text((rx - pw_txt, y0 + 2), price_txt, fill=(255, 255, 255, 255), font=f_price)
 
-        pill_w, pill_h = 68, 21
-        px0, py0, px1, py1 = rx - pill_w, y0 + 34, rx, y0 + 55
-        cd.rounded_rectangle((px0, py0, px1, py1), radius=7, fill=pill_col)
+        pill_w = 78
+        px0, py0, px1, py1 = rx - pill_w, y0 + 35, rx, y0 + 59
+        bd.rounded_rectangle((px0, py0, px1, py1), radius=7, fill=pill_col)
         pct_fit = _fit_ttf(td, pct_str, f_pct, pill_w - 6)
         draw_centered_in_box(td, (px0, py0, px1, py1), pct_fit, f_pct, (255, 255, 255, 255))
 
         prev_str = _fmt_stock_price(prev_val, q.get("market", "us"))
-        prev_txt = _fit_ttf(td, f"昨 {prev_str}", f_prev, 86)
+        prev_txt = _fit_ttf(td, f"昨 {prev_str}", f_prev, 94)
         prev_w = td.textlength(prev_txt, font=f_prev)
-        draw_txt((px0 - 6 - prev_w, y0 + 37), prev_txt, f_prev, fill=(213, 230, 255, 255), shadow_off=(1, 1))
+        td.text((px0 - 6 - prev_w, y0 + 37), prev_txt, fill=(220, 234, 255, 255), font=f_prev)
 
-    canvas = Image.alpha_composite(canvas, card_layer)
+    canvas = Image.alpha_composite(canvas, badge_layer)
     canvas = Image.alpha_composite(canvas, chart_layer)
-    canvas = Image.alpha_composite(canvas, shadow_layer)
     canvas = Image.alpha_composite(canvas, text_layer)
 
     rgb = canvas.convert("RGB")
@@ -1886,6 +1938,16 @@ async def run_session(link, mgr):
         await asyncio.to_thread(send_video, link, init_vid)
     send_packet(link, 12, bytes([1 if init_mode == "video" else 0]))
     send_packet(link, 15, bytes([brightness_to_u8(init_brightness)]))
+
+    if isinstance(link, SerialTransport):
+        cfg = load_config()
+        saved_ssid = str(cfg.get("ssid", "")).strip()
+        enc_pw = cfg.get("wifi_pass_dpapi")
+        if saved_ssid and isinstance(enc_pw, str):
+            saved_pw = _dpapi_unprotect(enc_pw)
+            if saved_pw is not None:
+                send_packet(link, 17, f"{saved_ssid}\n{saved_pw}".encode("utf-8"))
+                log.info("Synced saved Wi-Fi credentials (auto-restore if ESP32 NVS wiped)")
 
     if (
         _cached_weather_rgb565 is not None
@@ -2505,13 +2567,18 @@ def open_wifi_dialog():
         root.attributes("-topmost", True)
 
         cfg = load_config()
+        saved_pw = ""
+        if isinstance(cfg.get("wifi_pass_dpapi"), str):
+            dec = _dpapi_unprotect(cfg["wifi_pass_dpapi"])
+            if dec is not None:
+                saved_pw = dec
         tk.Label(root, text="Wi-Fi SSID (2.4 GHz):").grid(row=0, column=0, padx=10, pady=(12, 4), sticky="w")
         ssid_var = tk.StringVar(value=cfg.get("ssid", ""))
         e_ssid = tk.Entry(root, textvariable=ssid_var, width=28)
         e_ssid.grid(row=0, column=1, padx=10, pady=(12, 4))
 
         tk.Label(root, text="Password:").grid(row=1, column=0, padx=10, pady=4, sticky="w")
-        pass_var = tk.StringVar()
+        pass_var = tk.StringVar(value=saved_pw)
         e_pass = tk.Entry(root, textvariable=pass_var, width=28, show="*")
         e_pass.grid(row=1, column=1, padx=10, pady=4)
 
@@ -2522,6 +2589,9 @@ def open_wifi_dialog():
                 messagebox.showwarning("Missing SSID", "Please enter a Wi-Fi name.", parent=root)
                 return
             cfg["ssid"] = ssid
+            enc_pw = _dpapi_protect(pw)
+            if enc_pw is not None:
+                cfg["wifi_pass_dpapi"] = enc_pw
             save_config(cfg)
             global _pending_wifi_creds
             with _state_lock:
