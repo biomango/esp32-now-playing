@@ -597,7 +597,7 @@ def _load_font(size: int, bold: bool = True):
     windir = os.environ.get("WINDIR", r"C:\Windows")
     fonts_dir = os.path.join(windir, "Fonts")
     names = (
-        ["msjhbd.ttc", "YuGothB.ttc", "msyhbd.ttc", "meiryob.ttc", "seguisb.ttf", "msjh.ttc"]
+        ["msjhbd.ttc", "YuGothB.ttc", "msyhbd.ttc", "meiryob.ttc", "segoeuib.ttf", "seguisb.ttf", "arialbd.ttf", "msjh.ttc"]
         if bold
         else ["msjh.ttc", "YuGothM.ttc", "msyh.ttc", "meiryo.ttc", "segoeui.ttf"]
     )
@@ -629,24 +629,31 @@ def _fit_ttf(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> str:
     return text[:lo] + "…" if lo > 0 else ""
 
 
+def _draw_centered_l(img_part: Image.Image, text: str, font, max_w: int):
+    d = ImageDraw.Draw(img_part)
+    s = _fit_ttf(d, text.strip(), font, max_w)
+    if not s:
+        return
+    bx0, by0, bx1, by1 = d.textbbox((0, 0), s, font=font)
+    tw = bx1 - bx0
+    th = by1 - by0
+    x = (img_part.width - tw) / 2 - bx0
+    y = (img_part.height - th) / 2 - by0
+    d.text((x, y), s, fill=255, font=font)
+
+
 def render_text_banner(title: str, artist: str) -> bytes:
-    img = Image.new("L", (TEXT_W, TEXT_H), 0)
-    draw = ImageDraw.Draw(img)
-    f_title = _load_font(27, bold=True)
-    f_artist = _load_font(18, bold=False)
+    img_t = Image.new("L", (TEXT_W, TEXT_SPLIT), 0)
+    img_a = Image.new("L", (TEXT_W, TEXT_H - TEXT_SPLIT), 0)
+    f_title = _load_font(28, bold=True)
+    f_artist = _load_font(21, bold=True)
 
-    t = _fit_ttf(draw, title.strip(), f_title, TEXT_W - 12)
-    a = _fit_ttf(draw, artist.strip(), f_artist, TEXT_W - 24)
+    _draw_centered_l(img_t, title, f_title, TEXT_W - 12)
+    _draw_centered_l(img_a, artist, f_artist, TEXT_W - 20)
 
-    if t:
-        tw = draw.textlength(t, font=f_title)
-        draw.text(((TEXT_W - tw) / 2, 5), t, fill=255, font=f_title)
-    if a:
-        aw = draw.textlength(a, font=f_artist)
-        draw.text(((TEXT_W - aw) / 2, TEXT_SPLIT + 4), a, fill=255, font=f_artist)
-
-    arr = (np.asarray(img, dtype=np.uint8) >> 4)  # 0..15
-    packed = (arr[:, 0::2] << 4) | arr[:, 1::2]
+    arr = np.vstack([np.asarray(img_t, dtype=np.uint8), np.asarray(img_a, dtype=np.uint8)])
+    q = ((arr.astype(np.uint16) * 15 + 127) // 255).astype(np.uint8)
+    packed = (q[:, 0::2] << 4) | q[:, 1::2]
     return packed.tobytes()
 
 
@@ -1140,15 +1147,15 @@ def render_weather_image(w: dict) -> bytes:
     is_day = bool(w.get("is_day", True))
 
     if not is_day:
-        c_top, c_mid, c_bot = (10, 18, 44), (20, 38, 82), (10, 16, 30)
+        c_top, c_mid, c_bot = (8, 14, 34), (16, 30, 66), (8, 12, 24)
     elif icon_kind in ("sun", "partly"):
-        c_top, c_mid, c_bot = (20, 88, 174), (52, 144, 212), (24, 68, 126)
+        c_top, c_mid, c_bot = (12, 48, 108), (24, 82, 146), (10, 32, 68)
     elif icon_kind in ("drizzle", "rain", "heavy_rain", "storm"):
-        c_top, c_mid, c_bot = (18, 36, 66), (34, 62, 98), (14, 24, 42)
+        c_top, c_mid, c_bot = (12, 26, 50), (24, 46, 78), (10, 18, 34)
     elif icon_kind == "snow":
-        c_top, c_mid, c_bot = (44, 84, 134), (82, 130, 178), (28, 50, 84)
+        c_top, c_mid, c_bot = (24, 52, 90), (42, 78, 120), (16, 32, 58)
     else:
-        c_top, c_mid, c_bot = (42, 64, 92), (70, 96, 128), (30, 44, 66)
+        c_top, c_mid, c_bot = (22, 38, 60), (38, 58, 86), (16, 24, 40)
 
     t = np.linspace(0.0, 1.0, LCD_SIZE)
     grad = np.zeros((LCD_SIZE, LCD_SIZE, 3), dtype=np.float32)
@@ -1168,48 +1175,61 @@ def render_weather_image(w: dict) -> bytes:
         for sx, sy, sr in ((128, 86, 1), (342, 74, 2), (376, 132, 1), (96, 152, 1), (318, 186, 1)):
             draw.ellipse((sx - sr, sy - sr, sx + sr, sy + sr), fill=(255, 255, 255, 165))
 
-    f_date = _load_font(15, bold=False)
-    f_city = _load_font(28, bold=True)
-    f_temp = _load_font(74, bold=True)
-    f_unit = _load_font(22, bold=True)
-    f_desc = _load_font(23, bold=True)
-    f_sub = _load_font(18, bold=False)
-    f_lbl = _load_font(14, bold=False)
-    f_val = _load_font(19, bold=True)
-
-    date_str = str(w.get("date_str", ""))
-    dw = draw.textlength(date_str, font=f_date)
-    draw.text(((LCD_SIZE - dw) / 2, 38), date_str, fill=(216, 234, 255, 230), font=f_date)
-
-    city = _fit_ttf(draw, str(w.get("city", "")), f_city, 280)
-    cw = draw.textlength(city, font=f_city)
-    draw.text(((LCD_SIZE - cw) / 2, 60), city, fill=(255, 255, 255, 255), font=f_city)
+    f_date = _load_font(16, bold=True)
+    f_city = _load_font(30, bold=True)
+    f_temp = _load_font(76, bold=True)
+    f_unit = _load_font(24, bold=True)
+    f_desc = _load_font(25, bold=True)
+    f_sub = _load_font(19, bold=True)
+    f_lbl = _load_font(15, bold=True)
+    f_val = _load_font(20, bold=True)
 
     icon_img = _draw_weather_icon(icon_kind, is_day, size=116)
-    canvas.alpha_composite(icon_img, (68, 108))
+    canvas.alpha_composite(icon_img, (66, 108))
 
-    temp_str = f"{w['temp']}°"
-    tw = draw.textlength(temp_str, font=f_temp)
-    tx = 204
-    draw.text((tx, 102), temp_str, fill=(255, 255, 255, 255), font=f_temp)
-    if tx + tw + 18 < 410:
-        draw.text((tx + tw + 2, 118), "C", fill=(215, 235, 255, 230), font=f_unit)
-
-    desc = _fit_ttf(draw, str(w.get("desc", "")), f_desc, 195)
-    draw.text((208, 192), desc, fill=(236, 245, 255, 250), font=f_desc)
-
-    hilo = f"最高 {w['hi']}°  最低 {w['lo']}°  體感 {w['feels']}°"
-    hw = draw.textlength(hilo, font=f_sub)
-    draw.text(((LCD_SIZE - hw) / 2, 244), hilo, fill=(222, 238, 255, 245), font=f_sub)
-
-    # Frosted-glass detail card (y=288..356, well inside circular screen)
+    # Dark frosted-glass detail card (y=286..356, well inside circular screen)
     overlay = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
-    od.rounded_rectangle((66, 288, 400, 356), radius=20, fill=(255, 255, 255, 34), outline=(255, 255, 255, 72), width=1)
-    od.line((177, 300, 177, 344), fill=(255, 255, 255, 58), width=1)
-    od.line((289, 300, 289, 344), fill=(255, 255, 255, 58), width=1)
+    od.rounded_rectangle((66, 286, 400, 356), radius=20, fill=(6, 14, 28, 165), outline=(255, 255, 255, 115), width=1)
+    od.line((177, 298, 177, 344), fill=(255, 255, 255, 85), width=1)
+    od.line((289, 298, 289, 344), fill=(255, 255, 255, 85), width=1)
     canvas = Image.alpha_composite(canvas, overlay)
-    draw = ImageDraw.Draw(canvas)
+
+    shadow_layer = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 0))
+    text_layer = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 0))
+    shadow_draw = ImageDraw.Draw(shadow_layer)
+    text_draw = ImageDraw.Draw(text_layer)
+
+    def draw_txt(xy, text, font, fill=(255, 255, 255, 255), shadow_off=(1, 2), shadow_alpha=180):
+        shadow_draw.text(
+            (xy[0] + shadow_off[0], xy[1] + shadow_off[1]),
+            text,
+            fill=(0, 0, 0, shadow_alpha),
+            font=font,
+        )
+        text_draw.text(xy, text, fill=fill, font=font)
+
+    date_str = _fit_ttf(text_draw, str(w.get("date_str", "")), f_date, 280)
+    dw = text_draw.textlength(date_str, font=f_date)
+    draw_txt(((LCD_SIZE - dw) / 2, 36), date_str, f_date, fill=(238, 246, 255, 255))
+
+    city = _fit_ttf(text_draw, str(w.get("city", "")), f_city, 284)
+    cw = text_draw.textlength(city, font=f_city)
+    draw_txt(((LCD_SIZE - cw) / 2, 58), city, f_city, fill=(255, 255, 255, 255))
+
+    temp_str = f"{w['temp']}°"
+    tw = text_draw.textlength(temp_str, font=f_temp)
+    tx = 202
+    draw_txt((tx, 100), temp_str, f_temp, fill=(255, 255, 255, 255), shadow_off=(2, 3))
+    if tx + tw + 18 < 414:
+        draw_txt((tx + tw + 2, 116), "C", f_unit, fill=(238, 246, 255, 255))
+
+    desc = _fit_ttf(text_draw, str(w.get("desc", "")), f_desc, 200)
+    draw_txt((206, 192), desc, f_desc, fill=(255, 255, 255, 255))
+
+    hilo = _fit_ttf(text_draw, f"最高 {w['hi']}°  最低 {w['lo']}°  體感 {w['feels']}°", f_sub, 384)
+    hw = text_draw.textlength(hilo, font=f_sub)
+    draw_txt(((LCD_SIZE - hw) / 2, 242), hilo, f_sub, fill=(242, 248, 255, 255))
 
     metrics = [
         (121, "濕度", f"{w['hum']}%"),
@@ -1217,10 +1237,15 @@ def render_weather_image(w: dict) -> bytes:
         (345, "風速", f"{w['wind']} km/h"),
     ]
     for mx, lbl, val in metrics:
-        lw = draw.textlength(lbl, font=f_lbl)
-        vw = draw.textlength(val, font=f_val)
-        draw.text((mx - lw / 2, 297), lbl, fill=(205, 226, 248, 230), font=f_lbl)
-        draw.text((mx - vw / 2, 321), val, fill=(255, 255, 255, 255), font=f_val)
+        lbl_fit = _fit_ttf(text_draw, lbl, f_lbl, 104)
+        val_fit = _fit_ttf(text_draw, val, f_val, 104)
+        lw = text_draw.textlength(lbl_fit, font=f_lbl)
+        vw = text_draw.textlength(val_fit, font=f_val)
+        draw_txt((mx - lw / 2, 294), lbl_fit, f_lbl, fill=(226, 238, 255, 255), shadow_off=(1, 1), shadow_alpha=150)
+        draw_txt((mx - vw / 2, 320), val_fit, f_val, fill=(255, 255, 255, 255), shadow_off=(1, 2), shadow_alpha=170)
+
+    canvas = Image.alpha_composite(canvas, shadow_layer)
+    canvas = Image.alpha_composite(canvas, text_layer)
 
     rgb = canvas.convert("RGB")
     a = np.asarray(rgb, dtype=np.uint16)

@@ -205,17 +205,24 @@ static inline void blendTextRow(int y, int x0, int x1) {
   if (!hasTextImg || y < TEXT_Y0 || y >= TEXT_Y0 + TEXT_H) return;
   int ty = y - TEXT_Y0;
   const uint8_t *arow = textAlpha + ty * (TEXT_W / 2);
+  const uint8_t *prow = (ty > 0) ? (textAlpha + (ty - 1) * (TEXT_W / 2)) : nullptr;
   bool isTitle = (ty < TEXT_SPLIT);
-  uint32_t tr = isTitle ? 31 : 25;
-  uint32_t tg = isTitle ? 63 : 50;
-  uint32_t tb = isTitle ? 31 : 25;
+  uint32_t tr = isTitle ? 31 : 30;
+  uint32_t tg = isTitle ? 63 : 62;
+  uint32_t tb = isTitle ? 31 : 31;
   int sx0 = max(x0, TEXT_X0);
   int sx1 = min(x1, TEXT_X0 + TEXT_W - 1);
   for (int sx = sx0; sx <= sx1; sx++) {
     int tx = sx - TEXT_X0;
     uint8_t packed = arow[tx >> 1];
     uint8_t a = (tx & 1) ? (packed & 0x0F) : (packed >> 4);
-    if (a) lineBuf[sx] = blendTo(lineBuf[sx], a, tr, tg, tb);
+    if (a) {
+      lineBuf[sx] = blendTo(lineBuf[sx], a, tr, tg, tb);
+    } else if (prow && tx > 0) {
+      uint8_t pp = prow[(tx - 1) >> 1];
+      uint8_t pa = ((tx - 1) & 1) ? (pp & 0x0F) : (pp >> 4);
+      if (pa >= 5) lineBuf[sx] = (lineBuf[sx] >> 1) & 0x7BEF;
+    }
   }
 }
 
@@ -319,11 +326,11 @@ static void cacheMusicText() {
   gfx->setTextSize(1);
   fitTitle = fitText(curTitle, 380);
   gfx->getTextBounds(fitTitle.c_str(), 0, 0, &x1, &y1, &w, &h);
-  titleX = max(36, (LCD_WIDTH - (int)w) / 2);
+  titleX = max(36, (LCD_WIDTH - (int)w - 1) / 2);
 
   fitArtist = fitText(curArtist, 360);
   gfx->getTextBounds(fitArtist.c_str(), 0, 0, &x1, &y1, &w, &h);
-  artistX = max(36, (LCD_WIDTH - (int)w) / 2);
+  artistX = max(36, (LCD_WIDTH - (int)w - 1) / 2);
 }
 
 static void drawCentered(const String &s, int y, uint16_t color, int maxW = 360) {
@@ -350,19 +357,19 @@ static void drawBatteryBadge() {
   int batW = 26;                // cuerpo 24px + borne 2px
   int innerW = boltW + batW + 5 + (int)tw;
 
-  bool useShadow = (activePage == PAGE_MUSIC);
+  bool useShadow = (activePage == PAGE_MUSIC || activePage == PAGE_WEATHER);
   uint16_t outlineCol, boltCol, fillCol, txtCol;
 
   if (activePage == PAGE_MUSIC || activePage == PAGE_WEATHER) {
-    outlineCol = 0xDF1F;
+    outlineCol = RGB565_WHITE;
     boltCol = 0xFFE0;
     fillCol = batChg ? 0x9FF3 : (batPct > 50 ? RGB565_WHITE : (batPct > 20 ? 0xFE60 : 0xFA8A));
-    txtCol = (batPct >= 0 && batPct <= 20) ? 0xFA8A : 0xDF1F;
+    txtCol = (batPct >= 0 && batPct <= 20) ? 0xFA8A : RGB565_WHITE;
   } else {
     outlineCol = batChg ? 0x47F4 : 0x9CF3;
     boltCol = 0xFFE0;
     fillCol = (batChg || batPct > 50) ? 0x07E0 : (batPct > 20 ? 0xFFE0 : 0xF800);
-    txtCol = batChg ? 0x87F0 : ((batPct >= 0 && batPct <= 20) ? 0xF800 : 0xCE79);
+    txtCol = batChg ? 0x87F0 : ((batPct >= 0 && batPct <= 20) ? 0xF800 : 0xEF7D);
   }
 
   int cx = CENTER - innerW / 2;
@@ -444,11 +451,22 @@ static void drawTitleOverlay() {
   if (!hasTextImg) {
     gfx->setFont(u8g2_font_wqy16_t_gb2312);
     gfx->setTextSize(1);
+    gfx->setTextColor(0x0000);
+    gfx->setCursor(titleX + 2, 295);
+    gfx->print(fitTitle);
     gfx->setTextColor(RGB565_WHITE);
     gfx->setCursor(titleX, 294);
     gfx->print(fitTitle);
-    gfx->setTextColor(0xCE79);
+    gfx->setCursor(titleX + 1, 294);
+    gfx->print(fitTitle);
+
+    gfx->setTextColor(0x0000);
+    gfx->setCursor(artistX + 2, 325);
+    gfx->print(fitArtist);
+    gfx->setTextColor(0xF7DF);
     gfx->setCursor(artistX, 324);
+    gfx->print(fitArtist);
+    gfx->setCursor(artistX + 1, 324);
     gfx->print(fitArtist);
   }
   drawControls(BTN_MUSIC_Y, musicPlaying);
@@ -474,9 +492,9 @@ static void renderMusicFrame() {
       for (int ty = 0; ty < TEXT_H; ty++) {
         const uint8_t *arow = textAlpha + ty * (TEXT_W / 2);
         bool isTitle = (ty < TEXT_SPLIT);
-        uint32_t tr = isTitle ? 31 : 25;
-        uint32_t tg = isTitle ? 63 : 50;
-        uint32_t tb = isTitle ? 31 : 25;
+        uint32_t tr = isTitle ? 31 : 30;
+        uint32_t tg = isTitle ? 63 : 62;
+        uint32_t tb = isTitle ? 31 : 31;
         uint16_t *row = fb + (TEXT_Y0 + ty) * LCD_WIDTH + TEXT_X0;
         for (int tx = 0; tx < TEXT_W; tx++) {
           uint8_t packed = arow[tx >> 1];
@@ -510,12 +528,12 @@ static void usageDraw() {
   drawBatteryBadge();
 
   // Estado de red arriba en pequeno
-  gfx->setFont(u8g2_font_helvR12_tr);
+  gfx->setFont(u8g2_font_helvB12_tr);
   gfx->setTextSize(1);
   String netInfo = (WiFi.status() == WL_CONNECTED)
                    ? ("WiFi " + WiFi.localIP().toString())
                    : (wifiConfigured ? "WiFi..." : "USB");
-  drawCentered(netInfo, 49, 0x632C, 290);
+  drawCentered(netInfo, 49, 0x9CF3, 290);
 
   gfx->setFont(u8g2_font_helvB18_tr);
   gfx->setTextSize(1);
@@ -545,12 +563,14 @@ static void usageDraw() {
   String statusStr = fitText(activeInfo, 290);
   int16_t sx1, sy1; uint16_t sw, sh;
   gfx->getTextBounds(statusStr.c_str(), 0, 0, &sx1, &sy1, &sw, &sh);
-  int totalW = 18 + (int)sw;
+  int totalW = 19 + (int)sw;
   int startX = (LCD_WIDTH - totalW) / 2;
   if (startX < 64) startX = 64;
   gfx->fillCircle(startX + 5, 95, 5, dotCol);
   gfx->setTextColor(txtCol);
   gfx->setCursor(startX + 16, 101);
+  gfx->print(statusStr);
+  gfx->setCursor(startX + 17, 101);
   gfx->print(statusStr);
 
   if (pos >= (int)usageTxt.length()) {
@@ -594,8 +614,8 @@ static void usageDraw() {
     int fillW = 310 * pct / 100;
     if (fillW > 2) gfx->fillRoundRect(78, y + 6, fillW, 13, 5, col);
 
-    gfx->setFont(u8g2_font_helvR12_tr);
-    gfx->setTextColor(0x9CF3);
+    gfx->setFont(u8g2_font_helvB12_tr);
+    gfx->setTextColor(0xBDF7);
     gfx->setCursor(78, y + 35);
     gfx->print(reset.substring(0, 28));
     y += 61;
