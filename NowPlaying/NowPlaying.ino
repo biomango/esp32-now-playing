@@ -31,6 +31,7 @@
 #include <Preferences.h>
 #define XPOWERS_CHIP_AXP2101
 #include <XPowersLib.h>
+#include "TouchDrvCSTXXX.hpp"
 #include "pin_config.h"
 
 #define ART 200
@@ -72,9 +73,12 @@ Arduino_Canvas *gfx0 = new Arduino_Canvas(LCD_WIDTH, LCD_HEIGHT, panel);
 Arduino_Canvas *gfx1 = new Arduino_Canvas(LCD_WIDTH, LCD_HEIGHT, panel);
 Arduino_Canvas *gfx = gfx0;
 
-// Tactil: auto-detecta CST820 (0x15) o CST9217 (0x5A) directo por Wire (sin SensorLib)
+// Tactil (identico a TamaPoke): CST820 (0x15) o CST9217 (0x5A)
+TouchDrvCST816  touchCst820;
+TouchDrvCST92xx touchCst9217;
+TouchDrvInterface *touch = nullptr;
 static uint8_t gTouchAddr = 0;
-static bool cst820Inited = false;
+static bool gTouchIsCst820 = false;
 static int16_t lastTapX = -1, lastTapY = -1;
 static uint32_t tapRingUntil = 0;
 
@@ -584,102 +588,57 @@ static void sendCtrlCmd(uint8_t cmd) {
   Serial.write(cmd);
 }
 
-static bool i2cProbe(uint8_t addr) {
-  Wire.beginTransmission(addr);
-  return Wire.endTransmission(true) == 0;
-}
-
-static bool cst820DisableSleep() {
-  Wire.beginTransmission(TOUCH_ADDR_CST820);
-  Wire.write(0xFE);  // CST820_REG_AUTO_SLP
-  Wire.write(0x01);  // disable auto-sleep
-  return Wire.endTransmission(true) == 0;
-}
-
 static void initTouch() {
-  pinMode(TP_RESET, OUTPUT);
-  pinMode(TP_INT, INPUT_PULLUP);
-  digitalWrite(TP_RESET, LOW);
-  delay(20);
-  digitalWrite(TP_RESET, HIGH);
-  delay(80);
-  if (i2cProbe(TOUCH_ADDR_CST820)) {
-    gTouchAddr = TOUCH_ADDR_CST820;
-    cst820Inited = cst820DisableSleep();
-  } else if (i2cProbe(TOUCH_ADDR_CST9217)) {
-    gTouchAddr = TOUCH_ADDR_CST9217;
-  } else {
-    gTouchAddr = 0;  // CST820 puede estar dormido hasta el primer toque
-  }
-}
-
-static bool readTouchPoint(int &outX, int &outY) {
-  // Si no se detecto al arrancar, reintentar ambos al detectar actividad
-  if (gTouchAddr == 0) {
-    if (i2cProbe(TOUCH_ADDR_CST820)) {
+  touchCst820.setPins(TP_RESET, TP_INT);
+  touchCst9217.setPins(TP_RESET, TP_INT);
+  for (int i = 0; i < 3 && !touch; i++) {
+    if (touchCst820.begin(Wire, TOUCH_ADDR_CST820, IIC_SDA, IIC_SCL)) {
+      touch = &touchCst820;
       gTouchAddr = TOUCH_ADDR_CST820;
-      cst820Inited = cst820DisableSleep();
-    } else if (i2cProbe(TOUCH_ADDR_CST9217)) {
+      gTouchIsCst820 = true;
+    } else if (touchCst9217.begin(Wire, TOUCH_ADDR_CST9217, IIC_SDA, IIC_SCL)) {
+      touch = &touchCst9217;
       gTouchAddr = TOUCH_ADDR_CST9217;
+      gTouchIsCst820 = false;
     } else {
-      return false;
+      delay(150);
     }
   }
-
-  if (gTouchAddr == TOUCH_ADDR_CST820) {
-    uint8_t buf[6] = {0};
-    Wire.beginTransmission(TOUCH_ADDR_CST820);
-    Wire.write(0x01);
-    if (Wire.endTransmission(false) != 0) {
-      // Fallback con STOP si repeated-start falla
-      Wire.beginTransmission(TOUCH_ADDR_CST820);
-      Wire.write(0x01);
-      if (Wire.endTransmission(true) != 0) return false;
-    }
-    if (Wire.requestFrom((uint8_t)TOUCH_ADDR_CST820, (uint8_t)6, (uint8_t)true) != 6) return false;
-    for (int i = 0; i < 6; i++) buf[i] = Wire.read();
-    if (!cst820Inited) cst820Inited = cst820DisableSleep();
-    if ((buf[1] & 0x0F) == 0) return false;
-    outX = ((buf[2] & 0x0F) << 8) | buf[3];
-    outY = ((buf[4] & 0x0F) << 8) | buf[5];
-    return true;
+  if (!touch) return;
+  if (gTouchIsCst820) {
+    touchCst820.disableAutoSleep();
+    touch->setMaxCoordinates(LCD_WIDTH, LCD_HEIGHT);
+    touch->setMirrorXY(TOUCH_CST820_MIRROR_X, TOUCH_CST820_MIRROR_Y);
+  } else {
+    touch->reset();
+    touch->setMaxCoordinates(LCD_WIDTH, LCD_HEIGHT);
+    touch->setMirrorXY(TOUCH_CST9217_MIRROR_X, TOUCH_CST9217_MIRROR_Y);
   }
-
-  if (gTouchAddr == TOUCH_ADDR_CST9217) {
-    uint8_t buf[7] = {0};
-    Wire.beginTransmission(TOUCH_ADDR_CST9217);
-    Wire.write(0xD0);
-    Wire.write(0x00);
-    if (Wire.endTransmission(false) != 0) return false;
-    if (Wire.requestFrom((uint8_t)TOUCH_ADDR_CST9217, (uint8_t)7, (uint8_t)true) != 7) return false;
-    for (int i = 0; i < 7; i++) buf[i] = Wire.read();
-    // ACK lectura CST9217 (0xD000 = 0xAB)
-    Wire.beginTransmission(TOUCH_ADDR_CST9217);
-    Wire.write(0xD0);
-    Wire.write(0x00);
-    Wire.write(0xAB);
-    Wire.endTransmission(true);
-    if ((buf[0] & 0x0F) != 0x06) return false;
-    int rx = ((int)buf[1] << 4) | (buf[3] >> 4);
-    int ry = ((int)buf[2] << 4) | (buf[3] & 0x0F);
-    // Panel original Waveshare montado girado 180 grados
-    outX = LCD_WIDTH - 1 - rx;
-    outY = LCD_HEIGHT - 1 - ry;
-    return true;
-  }
-  return false;
+  pinMode(TP_INT, INPUT_PULLUP);
 }
 
 static void pollTouch() {
   static uint32_t lastPoll = 0;
   static uint32_t lastTapMs = 0;
   static bool wasPressed = false;
+  static uint8_t nackStreak = 0;
+  if (!touch) return;
   uint32_t now = millis();
-  if (now - lastPoll < 35) return;
+  if (now - lastPoll < 25) return;
   lastPoll = now;
 
-  int x = 0, y = 0;
-  bool pressed = readTouchPoint(x, y);
+  int16_t x = 0, y = 0;
+  bool pressed = false;
+  Wire.beginTransmission(gTouchAddr);
+  if (Wire.endTransmission() != 0) {
+    if (!wasPressed || ++nackStreak < 3) return;
+    nackStreak = 0;
+    pressed = false;
+  } else {
+    nackStreak = 0;
+    pressed = touch->getPoint(&x, &y, 1) > 0;
+  }
+
   if (pressed && !wasPressed && (now - lastTapMs >= 260)) {
     x = constrain(x, 0, LCD_WIDTH - 1);
     y = constrain(y, 0, LCD_HEIGHT - 1);
