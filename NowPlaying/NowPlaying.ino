@@ -73,12 +73,17 @@ Arduino_Canvas *gfx0 = new Arduino_Canvas(LCD_WIDTH, LCD_HEIGHT, panel);
 Arduino_Canvas *gfx1 = new Arduino_Canvas(LCD_WIDTH, LCD_HEIGHT, panel);
 Arduino_Canvas *gfx = gfx0;
 
+// No declarar XPowersPMU local en setup(): su destructor llama Wire.end() y apaga el I2C en loop().
+static XPowersPMU pmu;
+
 // Tactil (identico a TamaPoke): CST820 (0x15) o CST9217 (0x5A)
 TouchDrvCST816  touchCst820;
 TouchDrvCST92xx touchCst9217;
 TouchDrvInterface *touch = nullptr;
 static uint8_t gTouchAddr = 0;
 static bool gTouchIsCst820 = false;
+static volatile bool gTouchIrq = false;
+static void IRAM_ATTR touchIsr() { gTouchIrq = true; }
 static int16_t lastTapX = -1, lastTapY = -1;
 static uint32_t tapRingUntil = 0;
 
@@ -615,6 +620,8 @@ static void initTouch() {
     touch->setMirrorXY(TOUCH_CST9217_MIRROR_X, TOUCH_CST9217_MIRROR_Y);
   }
   pinMode(TP_INT, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(TP_INT), touchIsr, FALLING);
+  Wire.setTimeOut(50);
 }
 
 static void pollTouch() {
@@ -624,8 +631,10 @@ static void pollTouch() {
   static uint8_t nackStreak = 0;
   if (!touch) return;
   uint32_t now = millis();
-  if (now - lastPoll < 25) return;
+  if (now - lastPoll < 20) return;
   lastPoll = now;
+  if (!gTouchIsCst820 && !gTouchIrq && !wasPressed) return;
+  gTouchIrq = false;
 
   int16_t x = 0, y = 0;
   bool pressed = false;
@@ -862,8 +871,7 @@ void setup() {
 
   Wire.begin(IIC_SDA, IIC_SCL);
   Wire.setClock(100000);
-  Wire.setTimeOut(20);
-  XPowersPMU pmu;
+  Wire.setTimeOut(50);
   if (pmu.begin(Wire, AXP2101_SLAVE_ADDRESS, IIC_SDA, IIC_SCL)) {
     pmu.setVbusCurrentLimit(XPOWERS_AXP2101_VBUS_CUR_LIM_900MA);
     pmu.setChargeTargetVoltage(XPOWERS_AXP2101_CHG_VOL_4V2);
@@ -902,9 +910,18 @@ void loop() {
 
   pollTouch();
 
-  if (!playing && activeBtn && millis() >= activeBtnUntil) {
-    activeBtn = 0;
-    usageScreen();
+  if (!playing) {
+    uint32_t now = millis();
+    bool needRedraw = false;
+    if (activeBtn && now >= activeBtnUntil) {
+      activeBtn = 0;
+      needRedraw = true;
+    }
+    if (lastTapX >= 0 && now >= tapRingUntil) {
+      lastTapX = -1;
+      needRedraw = true;
+    }
+    if (needRedraw) usageScreen();
   }
 
   if (playing) {
