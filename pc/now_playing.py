@@ -1,9 +1,9 @@
 """Windows system-tray companion app for esp32-now-playing (USB + Wi-Fi).
 
-Sends current Windows media (album art, title, artist), Antigravity AI quota
-(`agy usage --json`), and active AI status (`agy conversations list` / running
-AI apps) to the ESP32-S3 over USB serial or Wi-Fi TCP, and handles touch
-playback controls (Previous / Play-Pause / Next) sent back from the ESP32.
+Sends current Windows Spotify media (album art / looping video, title, artist),
+Antigravity AI quota (`agy usage --json`), active AI status, and current-region
+weather to the ESP32-S3 over USB serial or Wi-Fi TCP, with Auto/Manual screen
+switching, customizable screen carousel, and touch playback controls.
 """
 import asyncio
 import ctypes
@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from io import BytesIO
 import json
 import logging
+import math
 import os
 import select
 import shutil
@@ -23,6 +24,8 @@ import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox
+import urllib.parse
+import urllib.request
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageSequence
@@ -40,16 +43,24 @@ except Exception:
     cv2 = None
 
 ART = 200
+LCD_SIZE = 466
 MAX_VID_FRAMES = 48
 TEXT_W = 380
 TEXT_H = 74
 TEXT_SPLIT = 42
 USAGE_EVERY = 20  # seconds between `agy usage --json` polls
+WEATHER_EVERY = 600  # seconds between weather refreshes
 ESPRESSIF_VID = 0x303A
 BRIDGE_VIDS = {0x10C4, 0x1A86, 0x0403}  # CP210x, CH340/CH343, FTDI
 
 TCP_PORT = 5678
 UDP_PORT = 5679
+
+PAGE_USAGE = 0
+PAGE_MUSIC = 1
+PAGE_WEATHER = 2
+PAGE_KEY_TO_ID = {"usage": PAGE_USAGE, "music": PAGE_MUSIC, "weather": PAGE_WEATHER}
+ALL_PAGE_KEYS = ["music", "usage", "weather"]
 
 CMD_PREV = 0x11
 CMD_PLAY = 0x12
@@ -81,9 +92,23 @@ _pending_cmds: list[int] = []
 _pending_wifi_creds: tuple[str, str] | None = None
 _pending_mode_sync = False
 _pending_video_path: str | None = None
+_pending_weather_refresh = False
+_pending_page_recalc = False
+_settings_win_open = False
 _state_lock = threading.Lock()
 _display_mode = "cd"  # "cd" or "video"
 _video_path: str | None = None
+_switch_mode = "auto"  # "auto" or "manual"
+_manual_page = "music"  # "music", "usage", or "weather"
+_carousel_enabled = True
+_carousel_interval = 15  # seconds (3..3600)
+_carousel_pages = ["music", "usage", "weather"]
+_weather_city = ""  # "" = auto-detect current region
+
+_cached_weather_rgb565: bytes | None = None
+_cached_weather_info: dict | None = None
+_cached_weather_city: str | None = None
+_cached_weather_ts: float = 0.0
 
 
 def load_config() -> dict:
@@ -101,6 +126,96 @@ def save_config(cfg: dict):
             json.dump(cfg, f)
     except Exception as e:
         log.warning("save_config failed: %s", e)
+
+
+def normalize_carousel_interval(val, default: int = 15) -> int:
+    try:
+        sec = int(val)
+    except Exception:
+        sec = default
+    return max(3, min(3600, sec))
+
+
+def normalize_carousel_pages(pages) -> list[str]:
+    if not isinstance(pages, list):
+        return list(ALL_PAGE_KEYS)
+    cleaned = [p for p in ALL_PAGE_KEYS if p in pages]
+    return cleaned if cleaned else list(ALL_PAGE_KEYS)
+
+
+def persist_settings():
+    with _state_lock:
+        snap = {
+            "display_mode": _display_mode,
+            "video_path": _video_path,
+            "switch_mode": _switch_mode,
+            "manual_page": _manual_page,
+            "carousel_enabled": _carousel_enabled,
+            "carousel_interval": _carousel_interval,
+            "carousel_pages": list(_carousel_pages),
+            "weather_city": _weather_city,
+        }
+    cfg = load_config()
+    cfg.update(snap)
+    save_config(cfg)
+
+
+def compute_available_pages(carousel_pages: list[str], is_playing: bool) -> list[str]:
+    avail = [p for p in ALL_PAGE_KEYS if p in carousel_pages and (p != "music" or is_playing)]
+    return avail if avail else ["usage"]
+
+
+class PageScheduler:
+    def __init__(self):
+        self.cur_page: str | None = None
+        self.prev_playing: bool = False
+        self.next_switch: float = 0.0
+
+    def reset(self):
+        self.cur_page = None
+        self.prev_playing = False
+        self.next_switch = 0.0
+
+    def step(
+        self,
+        now: float,
+        switch_mode: str,
+        manual_page: str,
+        carousel_enabled: bool,
+        carousel_interval: int,
+        carousel_pages: list[str],
+        is_playing: bool,
+        force_recalc: bool = False,
+    ) -> str:
+        interval = normalize_carousel_interval(carousel_interval)
+        if switch_mode == "manual":
+            target = manual_page if manual_page in PAGE_KEY_TO_ID else "usage"
+            self.cur_page = target
+            self.prev_playing = is_playing
+            return target
+
+        if not carousel_enabled:
+            target = "music" if is_playing else "usage"
+            self.cur_page = target
+            self.prev_playing = is_playing
+            return target
+
+        avail = compute_available_pages(carousel_pages, is_playing)
+        if is_playing and not self.prev_playing and "music" in avail:
+            self.cur_page = "music"
+            self.next_switch = now + interval
+        elif self.cur_page not in avail:
+            self.cur_page = avail[0]
+            self.next_switch = now + interval
+        elif len(avail) > 1 and now >= self.next_switch:
+            idx = (avail.index(self.cur_page) + 1) % len(avail)
+            self.cur_page = avail[idx]
+            self.next_switch = now + interval
+        elif force_recalc or self.next_switch > now + interval:
+            self.next_switch = now + interval
+
+        self.prev_playing = is_playing
+        return self.cur_page
 
 
 class TransportError(Exception):
@@ -424,7 +539,10 @@ def _load_font(size: int, bold: bool = True):
                 return ImageFont.truetype(p, size)
             except Exception:
                 continue
-    return ImageFont.load_default()
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
 
 
 def _fit_ttf(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> str:
@@ -565,6 +683,492 @@ def send_video(link, path: str) -> bool:
             chunk = rgb565[y * row_bytes : (y + h) * row_bytes]
             send_packet(link, 11, struct.pack("<HHH", fi, y, h) + chunk)
     log.info("Video upload complete (%d frames)", len(frames))
+    return True
+
+
+TW_CITY_ZH = {
+    "taipei": "台北市",
+    "taipei city": "台北市",
+    "new taipei": "新北市",
+    "new taipei city": "新北市",
+    "xinbei": "新北市",
+    "taoyuan": "桃園市",
+    "taoyuan city": "桃園市",
+    "taichung": "台中市",
+    "taichung city": "台中市",
+    "tainan": "台南市",
+    "tainan city": "台南市",
+    "kaohsiung": "高雄市",
+    "kaohsiung city": "高雄市",
+    "keelung": "基隆市",
+    "hsinchu": "新竹市",
+    "hsinchu city": "新竹市",
+    "hsinchu county": "新竹縣",
+    "zhubei": "竹北市",
+    "miaoli": "苗栗縣",
+    "changhua": "彰化縣",
+    "nantou": "南投縣",
+    "yunlin": "雲林縣",
+    "chiayi": "嘉義市",
+    "chiayi city": "嘉義市",
+    "chiayi county": "嘉義縣",
+    "pingtung": "屏東縣",
+    "yilan": "宜蘭縣",
+    "hualien": "花蓮縣",
+    "taitung": "台東縣",
+    "penghu": "澎湖縣",
+    "kinmen": "金門縣",
+    "lienchiang": "連江縣",
+    "matsu": "馬祖",
+    "banqiao": "板橋區",
+    "zhonghe": "中和區",
+    "yonghe": "永和區",
+    "xindian": "新店區",
+    "sanchong": "三重區",
+    "xinzhuang": "新莊區",
+    "tucheng": "土城區",
+    "luzhou": "蘆洲區",
+    "xizhi": "汐止區",
+    "tamsui": "淡水區",
+    "danshui": "淡水區",
+    "linkou": "林口區",
+    "shulin": "樹林區",
+    "zhongli": "中壢區",
+    "chungli": "中壢區",
+    "pingzhen": "平鎮區",
+    "yangmei": "楊梅區",
+    "fengyuan": "豐原區",
+    "beitun": "北屯區",
+    "xitun": "西屯區",
+    "nantun": "南屯區",
+    "yongkang": "永康區",
+    "zuoying": "左營區",
+    "sanmin": "三民區",
+    "fengshan": "鳳山區",
+    "gangshan": "岡山區",
+    "neihu": "內湖區",
+    "shilin": "士林區",
+    "beitou": "北投區",
+    "daan": "大安區",
+    "da'an": "大安區",
+    "xinyi": "信義區",
+    "songshan": "松山區",
+    "zhongshan": "中山區",
+    "zhongzheng": "中正區",
+    "wanhua": "萬華區",
+    "nangang": "南港區",
+    "wenshan": "文山區",
+    "datong": "大同區",
+}
+
+WMO_WEATHER = {
+    0: ("晴朗", "sun"),
+    1: ("大致晴朗", "partly"),
+    2: ("多雲時晴", "partly"),
+    3: ("陰天", "cloud"),
+    45: ("有霧", "fog"),
+    48: ("濃霧", "fog"),
+    51: ("毛毛雨", "drizzle"),
+    53: ("小雨", "drizzle"),
+    55: ("細雨", "drizzle"),
+    56: ("凍毛雨", "drizzle"),
+    57: ("凍雨", "rain"),
+    61: ("小雨", "rain"),
+    63: ("中雨", "rain"),
+    65: ("大雨", "heavy_rain"),
+    66: ("凍小雨", "rain"),
+    67: ("凍大雨", "heavy_rain"),
+    71: ("小雪", "snow"),
+    73: ("中雪", "snow"),
+    75: ("大雪", "snow"),
+    77: ("霰雪", "snow"),
+    80: ("短暫陣雨", "rain"),
+    81: ("陣雨", "rain"),
+    82: ("強陣雨", "heavy_rain"),
+    85: ("陣雪", "snow"),
+    86: ("強陣雪", "snow"),
+    95: ("雷雨", "storm"),
+    96: ("雷雨伴冰雹", "storm"),
+    99: ("強雷暴冰雹", "storm"),
+}
+
+_loc_cache: dict = {"key": None, "ts": 0.0, "val": None}
+
+
+def _http_get_json(url: str, timeout: float = 6.0) -> dict | None:
+    req = urllib.request.Request(url, headers={"User-Agent": "NowPlayingPC/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception as e:
+        log.debug("HTTP fetch failed (%s): %s", url.split("?")[0], e)
+        return None
+
+
+def _has_cjk(s: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in s)
+
+
+def _localize_city_name(raw_city: str, raw_region: str = "") -> str:
+    for cand in (raw_city, raw_region):
+        s = (cand or "").strip()
+        if not s:
+            continue
+        if _has_cjk(s):
+            return s
+        low = s.lower()
+        if low in TW_CITY_ZH:
+            return TW_CITY_ZH[low]
+        for suffix in (" city", " county", " district", " township"):
+            if low.endswith(suffix):
+                stem = low[: -len(suffix)].strip()
+                if stem in TW_CITY_ZH:
+                    return TW_CITY_ZH[stem]
+    return (raw_city or raw_region or "").strip()
+
+
+def resolve_location(city_override: str) -> tuple[float, float, str] | None:
+    key = city_override.strip()
+    now = time.time()
+    if _loc_cache["val"] is not None and _loc_cache["key"] == key and (now - _loc_cache["ts"]) < 3600:
+        return _loc_cache["val"]
+
+    res: tuple[float, float, str] | None = None
+    if key:
+        q = urllib.parse.quote(key)
+        for lang_param in ("&language=zh", ""):
+            data = _http_get_json(
+                f"https://geocoding-api.open-meteo.com/v1/search?name={q}&count=1{lang_param}&format=json"
+            )
+            items = (data or {}).get("results") or []
+            if items:
+                r = items[0]
+                name = str(r.get("name") or key)
+                if not _has_cjk(name):
+                    name = _localize_city_name(name) or name
+                res = (float(r["latitude"]), float(r["longitude"]), name)
+                break
+    else:
+        lat = lon = None
+        raw_city = raw_region = ""
+
+        d = _http_get_json("https://ipwho.is/")
+        if d and d.get("success") is not False and d.get("latitude") is not None:
+            lat = float(d["latitude"])
+            lon = float(d["longitude"])
+            raw_city = str(d.get("city") or "")
+            raw_region = str(d.get("region") or "")
+
+        if lat is None:
+            d = _http_get_json("http://ip-api.com/json/?fields=status,city,regionName,lat,lon")
+            if d and d.get("status") == "success" and d.get("lat") is not None:
+                lat = float(d["lat"])
+                lon = float(d["lon"])
+                raw_city = str(d.get("city") or "")
+                raw_region = str(d.get("regionName") or "")
+
+        if lat is None:
+            d = _http_get_json("https://ipapi.co/json/")
+            if d and d.get("latitude") is not None:
+                lat = float(d["latitude"])
+                lon = float(d["longitude"])
+                raw_city = str(d.get("city") or "")
+                raw_region = str(d.get("region") or "")
+
+        if lat is None:
+            d = _http_get_json("https://ipinfo.io/json")
+            if d and "," in str(d.get("loc", "")):
+                p0, p1 = str(d["loc"]).split(",", 1)
+                try:
+                    lat, lon = float(p0), float(p1)
+                    raw_city = str(d.get("city") or "")
+                    raw_region = str(d.get("region") or "")
+                except ValueError:
+                    lat = lon = None
+
+        if lat is not None and lon is not None:
+            name = _localize_city_name(raw_city, raw_region)
+            if not _has_cjk(name):
+                rev = _http_get_json(
+                    f"https://api.bigdatacloud.net/data/reverse-geocode-client?latitude={lat:.4f}&longitude={lon:.4f}&localityLanguage=zh-Hant",
+                    timeout=4.0,
+                )
+                if rev:
+                    zh_name = str(
+                        rev.get("city") or rev.get("locality") or rev.get("principalSubdivision") or ""
+                    ).strip()
+                    if zh_name:
+                        name = zh_name
+            res = (lat, lon, name or raw_city or raw_region or "目前地區")
+
+    if res is not None:
+        _loc_cache["key"] = key
+        _loc_cache["ts"] = now
+        _loc_cache["val"] = res
+    return res
+
+
+def fetch_weather(city_override: str = "") -> dict | None:
+    loc = resolve_location(city_override)
+    if not loc:
+        return None
+    lat, lon, city = loc
+    url = (
+        f"https://api.open-meteo.com/v1/forecast"
+        f"?latitude={lat:.4f}&longitude={lon:.4f}"
+        f"&current=temperature_2m,relative_humidity_2m,apparent_temperature,"
+        f"weather_code,wind_speed_10m,is_day"
+        f"&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+        f"&timezone=auto&forecast_days=1"
+    )
+    data = _http_get_json(url)
+    if not data or "current" not in data:
+        return None
+    cur = data.get("current") or {}
+    daily = data.get("daily") or {}
+    temp = round(float(cur.get("temperature_2m", 0)))
+    feels = round(float(cur.get("apparent_temperature", temp)))
+    hum = int(round(float(cur.get("relative_humidity_2m", 0))))
+    wind = round(float(cur.get("wind_speed_10m", 0)))
+    code = int(cur.get("weather_code", 0))
+    is_day = bool(cur.get("is_day", 1))
+    hi_list = daily.get("temperature_2m_max") or [temp]
+    lo_list = daily.get("temperature_2m_min") or [temp]
+    pop_list = daily.get("precipitation_probability_max") or [0]
+    hi = round(float(hi_list[0]))
+    lo = round(float(lo_list[0]))
+    pop = int(round(float(pop_list[0] or 0)))
+    desc, icon = WMO_WEATHER.get(code, ("陰晴不定", "cloud"))
+    if not is_day and code in (0, 1):
+        desc = "晴朗夜晚" if code == 0 else "晴時多雲"
+    now_dt = datetime.now()
+    weekdays = ("週一", "週二", "週三", "週四", "週五", "週六", "週日")
+    date_str = f"{now_dt.month}/{now_dt.day} {weekdays[now_dt.weekday()]} {now_dt.strftime('%H:%M')}"
+    return {
+        "city": city,
+        "temp": temp,
+        "feels": feels,
+        "hum": hum,
+        "wind": wind,
+        "code": code,
+        "is_day": is_day,
+        "desc": desc,
+        "icon": icon,
+        "hi": hi,
+        "lo": lo,
+        "pop": pop,
+        "date_str": date_str,
+    }
+
+
+def _draw_cloud(d: ImageDraw.ImageDraw, cx: int, cy: int, scale: float, color: tuple):
+    r1 = int(28 * scale)
+    r2 = int(38 * scale)
+    r3 = int(26 * scale)
+    d.ellipse(
+        (cx - int(54 * scale), cy - int(22 * scale), cx - int(54 * scale) + 2 * r1, cy - int(22 * scale) + 2 * r1),
+        fill=color,
+    )
+    d.ellipse(
+        (cx - int(26 * scale), cy - int(44 * scale), cx - int(26 * scale) + 2 * r2, cy - int(44 * scale) + 2 * r2),
+        fill=color,
+    )
+    d.ellipse(
+        (cx + int(12 * scale), cy - int(18 * scale), cx + int(12 * scale) + 2 * r3, cy - int(18 * scale) + 2 * r3),
+        fill=color,
+    )
+    d.rounded_rectangle(
+        (cx - int(58 * scale), cy - int(4 * scale), cx + int(58 * scale), cy + int(34 * scale)),
+        radius=int(18 * scale),
+        fill=color,
+    )
+
+
+def _draw_sun(d: ImageDraw.ImageDraw, cx: int, cy: int, r: int):
+    d.ellipse((cx - int(r * 1.45), cy - int(r * 1.45), cx + int(r * 1.45), cy + int(r * 1.45)), fill=(255, 210, 70, 55))
+    for k in range(8):
+        ang = k * math.pi / 4.0
+        x0 = cx + math.cos(ang) * (r * 1.25)
+        y0 = cy + math.sin(ang) * (r * 1.25)
+        x1 = cx + math.cos(ang) * (r * 1.68)
+        y1 = cy + math.sin(ang) * (r * 1.68)
+        d.line((x0, y0, x1, y1), fill=(255, 218, 90, 240), width=max(4, r // 5))
+    d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(255, 208, 64, 255))
+
+
+def _draw_moon(canvas: Image.Image, cx: int, cy: int, r: int):
+    w, h = canvas.size
+    mask = Image.new("L", (w, h), 0)
+    md = ImageDraw.Draw(mask)
+    md.ellipse((cx - r, cy - r, cx + r, cy + r), fill=255)
+    md.ellipse((cx - int(r * 0.35), cy - int(r * 1.15), cx + int(r * 1.35), cy + int(r * 0.55)), fill=0)
+    layer = Image.new("RGBA", (w, h), (255, 228, 140, 255))
+    layer.putalpha(mask)
+    canvas.alpha_composite(layer)
+
+
+def _draw_weather_icon(icon_kind: str, is_day: bool, size: int = 120) -> Image.Image:
+    s = size * 2  # 2x supersampling for crisp anti-aliasing
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    cx, cy = s // 2, s // 2
+
+    if icon_kind == "sun":
+        if is_day:
+            _draw_sun(d, cx, cy, int(s * 0.20))
+        else:
+            _draw_moon(img, cx, cy, int(s * 0.24))
+            d = ImageDraw.Draw(img)
+            for sx, sy, sr in ((cx + 52, cy - 42, 6), (cx + 66, cy - 8, 4), (cx - 56, cy - 48, 4)):
+                d.ellipse((sx - sr, sy - sr, sx + sr, sy + sr), fill=(255, 245, 200, 235))
+    elif icon_kind == "partly":
+        if is_day:
+            _draw_sun(d, cx - 34, cy - 26, int(s * 0.14))
+        else:
+            _draw_moon(img, cx - 30, cy - 24, int(s * 0.16))
+            d = ImageDraw.Draw(img)
+        _draw_cloud(d, cx + 10, cy + 16, 1.32, (242, 248, 255, 250))
+    elif icon_kind == "cloud":
+        _draw_cloud(d, cx - 18, cy - 10, 1.12, (205, 222, 244, 220))
+        _draw_cloud(d, cx + 12, cy + 14, 1.32, (244, 249, 255, 250))
+    elif icon_kind == "fog":
+        _draw_cloud(d, cx, cy - 16, 1.24, (226, 236, 248, 240))
+        for fy in (cy + 34, cy + 54, cy + 74):
+            d.rounded_rectangle((cx - 72, fy, cx + 72, fy + 10), radius=5, fill=(210, 225, 242, 215))
+    elif icon_kind in ("drizzle", "rain", "heavy_rain"):
+        cloud_col = (195, 212, 232, 245) if icon_kind == "heavy_rain" else (234, 242, 255, 250)
+        _draw_cloud(d, cx, cy - 18, 1.28, cloud_col)
+        drops = (-44, -14, 16, 46) if icon_kind == "rain" else ((-36, 0, 36) if icon_kind == "drizzle" else (-52, -26, 0, 26, 52))
+        drop_len = 20 if icon_kind == "drizzle" else 34
+        drop_col = (130, 210, 255, 245) if icon_kind != "heavy_rain" else (96, 196, 255, 255)
+        for dx in drops:
+            d.line((cx + dx, cy + 32, cx + dx - 12, cy + 32 + drop_len), fill=drop_col, width=7)
+    elif icon_kind == "storm":
+        _draw_cloud(d, cx, cy - 22, 1.30, (190, 206, 228, 245))
+        bolt = [
+            (cx + 8, cy + 20),
+            (cx - 18, cy + 54),
+            (cx + 2, cy + 54),
+            (cx - 12, cy + 92),
+            (cx + 30, cy + 44),
+            (cx + 8, cy + 44),
+        ]
+        d.polygon(bolt, fill=(255, 214, 56, 255))
+        for dx in (-44, 42):
+            d.line((cx + dx, cy + 32, cx + dx - 10, cy + 62), fill=(120, 205, 255, 235), width=6)
+    elif icon_kind == "snow":
+        _draw_cloud(d, cx, cy - 18, 1.28, (236, 244, 255, 250))
+        for sx, sy in ((cx - 42, cy + 42), (cx, cy + 54), (cx + 42, cy + 42), (cx - 20, cy + 74), (cx + 22, cy + 74)):
+            d.ellipse((sx - 7, sy - 7, sx + 7, sy + 7), fill=(255, 255, 255, 245))
+    else:
+        _draw_cloud(d, cx, cy, 1.28, (238, 245, 255, 250))
+
+    return img.resize((size, size), Image.LANCZOS)
+
+
+def render_weather_image(w: dict) -> bytes:
+    icon_kind = w.get("icon", "cloud")
+    is_day = bool(w.get("is_day", True))
+
+    if not is_day:
+        c_top, c_mid, c_bot = (10, 18, 44), (20, 38, 82), (10, 16, 30)
+    elif icon_kind in ("sun", "partly"):
+        c_top, c_mid, c_bot = (20, 88, 174), (52, 144, 212), (24, 68, 126)
+    elif icon_kind in ("drizzle", "rain", "heavy_rain", "storm"):
+        c_top, c_mid, c_bot = (18, 36, 66), (34, 62, 98), (14, 24, 42)
+    elif icon_kind == "snow":
+        c_top, c_mid, c_bot = (44, 84, 134), (82, 130, 178), (28, 50, 84)
+    else:
+        c_top, c_mid, c_bot = (42, 64, 92), (70, 96, 128), (30, 44, 66)
+
+    t = np.linspace(0.0, 1.0, LCD_SIZE)
+    grad = np.zeros((LCD_SIZE, LCD_SIZE, 3), dtype=np.float32)
+    for ch in range(3):
+        col = np.interp(t, [0.0, 0.55, 1.0], [c_top[ch], c_mid[ch], c_bot[ch]])
+        grad[:, :, ch] = col[:, None]
+
+    # Subtle bottom darkening so white ESP32 touch controls stand out clearly
+    vig_t = np.clip((np.arange(LCD_SIZE) - 350) / 95.0, 0.0, 1.0)[:, None, None]
+    dark = np.array([[[8.0, 12.0, 20.0]]], dtype=np.float32)
+    arr = grad * (1.0 - 0.85 * vig_t) + dark * (0.85 * vig_t)
+
+    canvas = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGB").convert("RGBA")
+    draw = ImageDraw.Draw(canvas)
+
+    if not is_day and icon_kind in ("sun", "partly"):
+        for sx, sy, sr in ((128, 86, 1), (342, 74, 2), (376, 132, 1), (96, 152, 1), (318, 186, 1)):
+            draw.ellipse((sx - sr, sy - sr, sx + sr, sy + sr), fill=(255, 255, 255, 165))
+
+    f_date = _load_font(15, bold=False)
+    f_city = _load_font(28, bold=True)
+    f_temp = _load_font(74, bold=True)
+    f_unit = _load_font(22, bold=True)
+    f_desc = _load_font(23, bold=True)
+    f_sub = _load_font(18, bold=False)
+    f_lbl = _load_font(14, bold=False)
+    f_val = _load_font(19, bold=True)
+
+    date_str = str(w.get("date_str", ""))
+    dw = draw.textlength(date_str, font=f_date)
+    draw.text(((LCD_SIZE - dw) / 2, 28), date_str, fill=(216, 234, 255, 230), font=f_date)
+
+    city = _fit_ttf(draw, str(w.get("city", "")), f_city, 280)
+    cw = draw.textlength(city, font=f_city)
+    draw.text(((LCD_SIZE - cw) / 2, 52), city, fill=(255, 255, 255, 255), font=f_city)
+
+    icon_img = _draw_weather_icon(icon_kind, is_day, size=116)
+    canvas.alpha_composite(icon_img, (68, 108))
+
+    temp_str = f"{w['temp']}°"
+    tw = draw.textlength(temp_str, font=f_temp)
+    tx = 204
+    draw.text((tx, 102), temp_str, fill=(255, 255, 255, 255), font=f_temp)
+    if tx + tw + 18 < 410:
+        draw.text((tx + tw + 2, 118), "C", fill=(215, 235, 255, 230), font=f_unit)
+
+    desc = _fit_ttf(draw, str(w.get("desc", "")), f_desc, 195)
+    draw.text((208, 192), desc, fill=(236, 245, 255, 250), font=f_desc)
+
+    hilo = f"最高 {w['hi']}°  最低 {w['lo']}°  體感 {w['feels']}°"
+    hw = draw.textlength(hilo, font=f_sub)
+    draw.text(((LCD_SIZE - hw) / 2, 244), hilo, fill=(222, 238, 255, 245), font=f_sub)
+
+    # Frosted-glass detail card (y=288..356, well inside circular screen)
+    overlay = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    od.rounded_rectangle((66, 288, 400, 356), radius=20, fill=(255, 255, 255, 34), outline=(255, 255, 255, 72), width=1)
+    od.line((177, 300, 177, 344), fill=(255, 255, 255, 58), width=1)
+    od.line((289, 300, 289, 344), fill=(255, 255, 255, 58), width=1)
+    canvas = Image.alpha_composite(canvas, overlay)
+    draw = ImageDraw.Draw(canvas)
+
+    metrics = [
+        (121, "濕度", f"{w['hum']}%"),
+        (233, "降雨機率", f"{w['pop']}%"),
+        (345, "風速", f"{w['wind']} km/h"),
+    ]
+    for mx, lbl, val in metrics:
+        lw = draw.textlength(lbl, font=f_lbl)
+        vw = draw.textlength(val, font=f_val)
+        draw.text((mx - lw / 2, 297), lbl, fill=(205, 226, 248, 230), font=f_lbl)
+        draw.text((mx - vw / 2, 321), val, fill=(255, 255, 255, 255), font=f_val)
+
+    rgb = canvas.convert("RGB")
+    a = np.asarray(rgb, dtype=np.uint16)
+    v = ((a[..., 0] >> 3) << 11) | ((a[..., 1] >> 2) << 5) | (a[..., 2] >> 3)
+    return v.astype("<u2").tobytes()
+
+
+def send_weather(link, rgb565: bytes) -> bool:
+    strip = 16
+    row_bytes = LCD_SIZE * 2
+    for y in range(0, LCD_SIZE, strip):
+        if _stop_event.is_set():
+            return False
+        h = min(strip, LCD_SIZE - y)
+        chunk = rgb565[y * row_bytes : (y + h) * row_bytes]
+        if not send_packet(link, 14, struct.pack("<HH", y, h) + chunk):
+            return False
     return True
 
 
@@ -722,8 +1326,13 @@ def probe_wifi(saved_ip: str | None = None):
 
 async def run_session(link, mgr):
     global _pending_wifi_creds, _pending_mode_sync, _pending_video_path
+    global _pending_weather_refresh, _pending_page_recalc
+    global _cached_weather_rgb565, _cached_weather_info, _cached_weather_city, _cached_weather_ts
+
     last = None
     was_playing = None
+    is_playing = False
+    cur_song_label = ""
     next_usage = 0.0
     next_active = 0.0
     next_media = 0.0
@@ -732,14 +1341,46 @@ async def run_session(link, mgr):
     cached_consuming = None
     cached_active = "@ACTIVE|0|AI Idle"
     last_sent_panel = None
+    last_sent_page = None
+    scheduler = PageScheduler()
 
-    # On new connection, upload saved video if in video mode and sync display mode
     with _state_lock:
         init_mode = _display_mode
         init_vid = _video_path
+        init_city = _weather_city
+        _pending_page_recalc = False
+
     if init_mode == "video" and init_vid and os.path.isfile(init_vid):
         await asyncio.to_thread(send_video, link, init_vid)
     send_packet(link, 12, bytes([1 if init_mode == "video" else 0]))
+
+    if (
+        _cached_weather_rgb565 is not None
+        and _cached_weather_city == init_city
+        and (time.time() - _cached_weather_ts) < WEATHER_EVERY
+    ):
+        await asyncio.to_thread(send_weather, link, _cached_weather_rgb565)
+        next_weather = _cached_weather_ts + WEATHER_EVERY
+    else:
+        next_weather = 0.0
+
+    def _refresh_status(page: str):
+        if page == "music":
+            if is_playing and cur_song_label:
+                set_status(f"Spotify: {cur_song_label}", connected=True)
+            else:
+                set_status(f"Connected ({link.label}) - Music", connected=True)
+        elif page == "weather":
+            w = _cached_weather_info
+            if w:
+                set_status(
+                    f"Connected ({link.label}) - {w['city']} {w['temp']}°C {w['desc']}",
+                    connected=True,
+                )
+            else:
+                set_status(f"Connected ({link.label}) - Weather", connected=True)
+        else:
+            set_status(f"Connected ({link.label}) - AI Usage", connected=True)
 
     while not _stop_event.is_set():
         drain_touch_cmds(link)
@@ -750,6 +1391,8 @@ async def run_session(link, mgr):
         creds = None
         new_vid = None
         sync_mode = False
+        do_weather_refresh = False
+        do_page_recalc = False
         with _state_lock:
             if _pending_wifi_creds is not None:
                 creds = _pending_wifi_creds
@@ -760,7 +1403,22 @@ async def run_session(link, mgr):
             if _pending_mode_sync:
                 sync_mode = True
                 _pending_mode_sync = False
+            if _pending_weather_refresh:
+                do_weather_refresh = True
+                _pending_weather_refresh = False
+            if _pending_page_recalc:
+                do_page_recalc = True
+                _pending_page_recalc = False
             cur_mode = _display_mode
+            cur_switch_mode = _switch_mode
+            cur_manual_page = _manual_page
+            cur_carousel_on = _carousel_enabled
+            cur_carousel_sec = _carousel_interval
+            cur_carousel_pages = list(_carousel_pages)
+            cur_city = _weather_city
+
+        if _cached_weather_city != cur_city:
+            do_weather_refresh = True
 
         if creds is not None:
             ssid, pw = creds
@@ -770,7 +1428,6 @@ async def run_session(link, mgr):
         if new_vid is not None:
             if await asyncio.to_thread(send_video, link, new_vid):
                 send_packet(link, 12, bytes([1]))
-                set_status(f"Connected ({link.label}) - Video", connected=True)
             sync_mode = False
 
         if sync_mode:
@@ -783,6 +1440,22 @@ async def run_session(link, mgr):
             next_ping = now + 10.0
             if not send_packet(link, 7, b""):
                 raise TransportError("keepalive ping timeout")
+
+        if do_weather_refresh or now >= next_weather:
+            w = await asyncio.to_thread(fetch_weather, cur_city)
+            if w:
+                rgb = await asyncio.to_thread(render_weather_image, w)
+                _cached_weather_info = w
+                _cached_weather_rgb565 = rgb
+                _cached_weather_city = cur_city
+                _cached_weather_ts = time.time()
+                next_weather = _cached_weather_ts + WEATHER_EVERY
+                await asyncio.to_thread(send_weather, link, rgb)
+                log.info("Weather updated: %s %s°C %s", w["city"], w["temp"], w["desc"])
+                if last_sent_page == "weather":
+                    _refresh_status("weather")
+            else:
+                next_weather = time.time() + 60.0
 
         panel_dirty = False
         if now >= next_usage:
@@ -815,13 +1488,15 @@ async def run_session(link, mgr):
                 send_packet(link, 5, bytes([1 if is_playing else 0]))
                 last = None
                 if not is_playing:
-                    set_status(f"Connected ({link.label}) - AI Usage", connected=True)
+                    cur_song_label = ""
             if s and is_playing:
                 p = await s.try_get_media_properties_async()
                 key = (p.title, p.artist)
                 if key != last:
                     last = key
-                    set_status(f"Spotify: {p.title} - {p.artist}", connected=True)
+                    cur_song_label = f"{p.title} - {p.artist}".strip(" -")
+                    if last_sent_page == "music":
+                        set_status(f"Spotify: {cur_song_label}", connected=True)
                     send_packet(link, 1, f"{p.title}\n{p.artist}".encode("utf-8"))
                     try:
                         banner = render_text_banner(p.title or "", p.artist or "")
@@ -834,6 +1509,22 @@ async def run_session(link, mgr):
                             send_art(link, art)
                         except Exception:
                             send_packet(link, 3, b"")
+
+        target_page = scheduler.step(
+            time.monotonic(),
+            cur_switch_mode,
+            cur_manual_page,
+            cur_carousel_on,
+            cur_carousel_sec,
+            cur_carousel_pages,
+            is_playing,
+            force_recalc=do_page_recalc,
+        )
+        if target_page != last_sent_page:
+            send_packet(link, 13, bytes([PAGE_KEY_TO_ID[target_page]]))
+            last_sent_page = target_page
+            _refresh_status(target_page)
+
         await asyncio.sleep(0.05)
 
 
@@ -879,6 +1570,179 @@ async def worker_main(fixed_target: str | None):
         finally:
             link.close()
         await asyncio.sleep(2)
+
+
+def open_settings_dialog():
+    with _state_lock:
+        global _settings_win_open
+        if _settings_win_open:
+            return
+        _settings_win_open = True
+        init_mode = _switch_mode
+        init_manual = _manual_page
+        init_car_on = _carousel_enabled
+        init_car_sec = _carousel_interval
+        init_car_pages = list(_carousel_pages)
+        init_city = _weather_city
+
+    def _ui():
+        global _settings_win_open
+        try:
+            root = tk.Tk()
+            root.title("NowPlaying 顯示與輪播設定")
+            root.resizable(False, False)
+            root.attributes("-topmost", True)
+
+            pad = {"padx": 12, "pady": 6}
+
+            # 1. Switch mode (Auto / Manual)
+            f_mode = tk.LabelFrame(root, text="切換模式", padx=10, pady=8)
+            f_mode.pack(fill="x", **pad)
+            mode_var = tk.StringVar(value=init_mode)
+            manual_var = tk.StringVar(value=init_manual)
+
+            r_auto = tk.Radiobutton(f_mode, text="自動切換（Auto）", variable=mode_var, value="auto")
+            r_auto.grid(row=0, column=0, columnspan=3, sticky="w")
+            r_man = tk.Radiobutton(f_mode, text="手動固定畫面（Manual）：", variable=mode_var, value="manual")
+            r_man.grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 2))
+
+            man_btns = [
+                tk.Radiobutton(f_mode, text="Spotify 音樂", variable=manual_var, value="music"),
+                tk.Radiobutton(f_mode, text="AI 額度", variable=manual_var, value="usage"),
+                tk.Radiobutton(f_mode, text="天氣狀況", variable=manual_var, value="weather"),
+            ]
+            for idx, b in enumerate(man_btns):
+                b.grid(row=2, column=idx, sticky="w", padx=(18 if idx == 0 else 6, 4))
+
+            # 2. Carousel settings
+            f_car = tk.LabelFrame(root, text="自動輪播設定", padx=10, pady=8)
+            f_car.pack(fill="x", **pad)
+            car_on_var = tk.BooleanVar(value=init_car_on)
+            chk_car = tk.Checkbutton(
+                f_car, text="開啟輪播（依間隔輪流顯示已勾選的畫面）", variable=car_on_var
+            )
+            chk_car.grid(row=0, column=0, columnspan=3, sticky="w")
+
+            tk.Label(f_car, text="輪播畫面：").grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 2))
+            var_pg_music = tk.BooleanVar(value="music" in init_car_pages)
+            var_pg_usage = tk.BooleanVar(value="usage" in init_car_pages)
+            var_pg_weather = tk.BooleanVar(value="weather" in init_car_pages)
+            car_chks = [
+                tk.Checkbutton(f_car, text="Spotify 音樂（播放時）", variable=var_pg_music),
+                tk.Checkbutton(f_car, text="AI 額度", variable=var_pg_usage),
+                tk.Checkbutton(f_car, text="天氣狀況", variable=var_pg_weather),
+            ]
+            for idx, c in enumerate(car_chks):
+                c.grid(row=2, column=idx, sticky="w", padx=(8 if idx == 0 else 4, 4))
+
+            f_int = tk.Frame(f_car)
+            f_int.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 2))
+            tk.Label(f_int, text="切換間隔（秒）：").pack(side="left")
+            sec_var = tk.StringVar(value=str(init_car_sec))
+            sp_sec = tk.Spinbox(f_int, from_=3, to=3600, textvariable=sec_var, width=6)
+            sp_sec.pack(side="left", padx=(4, 8))
+            preset_btns = []
+            for p_sec in (5, 10, 15, 30, 60):
+                pb = tk.Button(
+                    f_int,
+                    text=f"{p_sec}s",
+                    width=4,
+                    command=lambda v=p_sec: sec_var.set(str(v)),
+                )
+                pb.pack(side="left", padx=2)
+                preset_btns.append(pb)
+
+            # 3. Weather location
+            f_wx = tk.LabelFrame(root, text="目前地區天氣狀況", padx=10, pady=8)
+            f_wx.pack(fill="x", **pad)
+            tk.Label(f_wx, text="城市名稱（留空＝自動偵測目前地區）：").pack(anchor="w")
+            f_city = tk.Frame(f_wx)
+            f_city.pack(fill="x", pady=(4, 2))
+            city_var = tk.StringVar(value=init_city)
+            e_city = tk.Entry(f_city, textvariable=city_var, width=26)
+            e_city.pack(side="left", fill="x", expand=True)
+
+            def sync_states(*_):
+                is_manual = (mode_var.get() == "manual")
+                for b in man_btns:
+                    b.configure(state="normal" if is_manual else "disabled")
+                chk_car.configure(state="disabled" if is_manual else "normal")
+                car_active = (not is_manual) and car_on_var.get()
+                st = "normal" if car_active else "disabled"
+                for c in car_chks:
+                    c.configure(state=st)
+                sp_sec.configure(state=st)
+                for pb in preset_btns:
+                    pb.configure(state=st)
+
+            mode_var.trace_add("write", sync_states)
+            car_on_var.trace_add("write", sync_states)
+            sync_states()
+
+            def on_save(refresh_wx: bool = False):
+                global _switch_mode, _manual_page, _carousel_enabled
+                global _carousel_interval, _carousel_pages, _weather_city
+                global _pending_page_recalc, _pending_weather_refresh
+
+                try:
+                    sec = int(sec_var.get().strip())
+                except ValueError:
+                    messagebox.showwarning("格式錯誤", "輪播秒數請輸入整數（3 ～ 3600 秒）。", parent=root)
+                    return
+                if sec < 3 or sec > 3600:
+                    messagebox.showwarning("數值範圍", "輪播秒數需介於 3 到 3600 秒之間。", parent=root)
+                    return
+
+                pages = []
+                if var_pg_music.get():
+                    pages.append("music")
+                if var_pg_usage.get():
+                    pages.append("usage")
+                if var_pg_weather.get():
+                    pages.append("weather")
+                if mode_var.get() == "auto" and car_on_var.get() and not pages:
+                    messagebox.showwarning("未選擇畫面", "開啟輪播時請至少勾選一個畫面。", parent=root)
+                    return
+
+                new_city = city_var.get().strip()
+                with _state_lock:
+                    city_changed = (new_city != _weather_city)
+                    _switch_mode = mode_var.get()
+                    _manual_page = manual_var.get()
+                    _carousel_enabled = bool(car_on_var.get())
+                    _carousel_interval = sec
+                    if pages:
+                        _carousel_pages = pages
+                    _weather_city = new_city
+                    _pending_page_recalc = True
+                    if refresh_wx or city_changed:
+                        _pending_weather_refresh = True
+                persist_settings()
+                if _tray_icon is not None:
+                    try:
+                        _tray_icon.update_menu()
+                    except Exception:
+                        pass
+                root.destroy()
+
+            tk.Button(
+                f_city,
+                text="套用並重抓天氣",
+                command=lambda: on_save(refresh_wx=True),
+            ).pack(side="left", padx=(6, 0))
+            tk.Label(f_wx, text="例如：Taipei、台中市、Kaohsiung、Tokyo（免金鑰 Open-Meteo）", fg="#666666").pack(anchor="w")
+
+            f_btn = tk.Frame(root)
+            f_btn.pack(fill="x", padx=12, pady=(4, 12))
+            tk.Button(f_btn, text="取消", width=10, command=root.destroy).pack(side="right", padx=(6, 0))
+            tk.Button(f_btn, text="儲存並套用", width=14, command=lambda: on_save(False)).pack(side="right")
+
+            root.mainloop()
+        finally:
+            with _state_lock:
+                _settings_win_open = False
+
+    threading.Thread(target=_ui, daemon=True).start()
 
 
 def open_wifi_dialog():
@@ -943,14 +1807,11 @@ def open_video_picker():
         if not path:
             return
         global _display_mode, _video_path, _pending_video_path
-        cfg = load_config()
-        cfg["display_mode"] = "video"
-        cfg["video_path"] = path
-        save_config(cfg)
         with _state_lock:
             _display_mode = "video"
             _video_path = path
             _pending_video_path = path
+        persist_settings()
         if _tray_icon is not None:
             try:
                 _tray_icon.update_menu()
@@ -962,22 +1823,59 @@ def open_video_picker():
 
 def run_tray(fixed_target: str | None):
     global _tray_icon, _display_mode, _video_path
+    global _switch_mode, _manual_page, _carousel_enabled, _carousel_interval, _carousel_pages, _weather_city
 
     cfg = load_config()
     _display_mode = cfg.get("display_mode", "cd")
+    if _display_mode not in ("cd", "video"):
+        _display_mode = "cd"
     _video_path = cfg.get("video_path")
+    sm = cfg.get("switch_mode", "auto")
+    _switch_mode = sm if sm in ("auto", "manual") else "auto"
+    mp = cfg.get("manual_page", "music")
+    _manual_page = mp if mp in PAGE_KEY_TO_ID else "music"
+    _carousel_enabled = bool(cfg.get("carousel_enabled", True))
+    _carousel_interval = normalize_carousel_interval(cfg.get("carousel_interval", 15))
+    _carousel_pages = normalize_carousel_pages(cfg.get("carousel_pages"))
+    _weather_city = str(cfg.get("weather_city", "")).strip()
 
     t = threading.Thread(target=lambda: asyncio.run(worker_main(fixed_target)), daemon=True)
     t.start()
 
+    def set_switch_mode(mode: str, page: str | None = None):
+        global _switch_mode, _manual_page, _pending_page_recalc
+        with _state_lock:
+            _switch_mode = mode
+            if page is not None:
+                _manual_page = page
+            _pending_page_recalc = True
+        persist_settings()
+        if _tray_icon is not None:
+            _tray_icon.update_menu()
+
+    def on_toggle_carousel(icon, item):
+        global _carousel_enabled, _pending_page_recalc
+        with _state_lock:
+            _carousel_enabled = not _carousel_enabled
+            _pending_page_recalc = True
+        persist_settings()
+        icon.update_menu()
+
+    def set_carousel_sec(sec: int):
+        global _carousel_interval, _pending_page_recalc
+        with _state_lock:
+            _carousel_interval = sec
+            _pending_page_recalc = True
+        persist_settings()
+        if _tray_icon is not None:
+            _tray_icon.update_menu()
+
     def on_mode_cd(icon, item):
         global _display_mode, _pending_mode_sync
-        c = load_config()
-        c["display_mode"] = "cd"
-        save_config(c)
         with _state_lock:
             _display_mode = "cd"
             _pending_mode_sync = True
+        persist_settings()
         icon.update_menu()
 
     def on_mode_video(icon, item):
@@ -985,20 +1883,17 @@ def run_tray(fixed_target: str | None):
         if not _video_path or not os.path.isfile(_video_path):
             open_video_picker()
             return
-        c = load_config()
-        c["display_mode"] = "video"
-        save_config(c)
         with _state_lock:
             _display_mode = "video"
             _pending_video_path = _video_path
             _pending_mode_sync = True
+        persist_settings()
         icon.update_menu()
 
-    def on_select_video(icon, item):
-        open_video_picker()
-
-    def on_set_wifi(icon, item):
-        open_wifi_dialog()
+    def on_refresh_weather(icon, item):
+        global _pending_weather_refresh
+        with _state_lock:
+            _pending_weather_refresh = True
 
     def on_open_log(icon, item):
         try:
@@ -1010,16 +1905,65 @@ def run_tray(fixed_target: str | None):
         _stop_event.set()
         icon.stop()
 
+    switch_menu = pystray.Menu(
+        pystray.MenuItem(
+            "自動 (Auto)",
+            lambda icon, item: set_switch_mode("auto"),
+            checked=lambda item: _switch_mode == "auto",
+            radio=True,
+        ),
+        pystray.MenuItem(
+            "手動: Spotify 音樂",
+            lambda icon, item: set_switch_mode("manual", "music"),
+            checked=lambda item: _switch_mode == "manual" and _manual_page == "music",
+            radio=True,
+        ),
+        pystray.MenuItem(
+            "手動: AI 額度",
+            lambda icon, item: set_switch_mode("manual", "usage"),
+            checked=lambda item: _switch_mode == "manual" and _manual_page == "usage",
+            radio=True,
+        ),
+        pystray.MenuItem(
+            "手動: 天氣狀況",
+            lambda icon, item: set_switch_mode("manual", "weather"),
+            checked=lambda item: _switch_mode == "manual" and _manual_page == "weather",
+            radio=True,
+        ),
+    )
+
+    carousel_menu = pystray.Menu(
+        pystray.MenuItem("開啟輪播", on_toggle_carousel, checked=lambda item: _carousel_enabled),
+        pystray.Menu.SEPARATOR,
+        *[
+            pystray.MenuItem(
+                f"每 {sec} 秒",
+                lambda icon, item, s=sec: set_carousel_sec(s),
+                checked=lambda item, s=sec: _carousel_interval == s,
+                radio=True,
+            )
+            for sec in (5, 10, 15, 30, 60)
+        ],
+    )
+
+    bg_menu = pystray.Menu(
+        pystray.MenuItem("旋轉 CD 封面", on_mode_cd, checked=lambda item: _display_mode == "cd", radio=True),
+        pystray.MenuItem("循環小影片 / GIF", on_mode_video, checked=lambda item: _display_mode == "video", radio=True),
+        pystray.MenuItem("選擇影片 / GIF...", lambda icon, item: open_video_picker()),
+    )
+
     menu = pystray.Menu(
         pystray.MenuItem(lambda item: _status_text, None, enabled=False),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Mode: Spinning CD Cover", on_mode_cd, checked=lambda item: _display_mode == "cd", radio=True),
-        pystray.MenuItem("Mode: Looping Video / GIF", on_mode_video, checked=lambda item: _display_mode == "video", radio=True),
-        pystray.MenuItem("Select Video / GIF...", on_select_video),
+        pystray.MenuItem("顯示與輪播設定...", lambda icon, item: open_settings_dialog(), default=True),
+        pystray.MenuItem("切換模式", switch_menu),
+        pystray.MenuItem("輪播設定", carousel_menu),
+        pystray.MenuItem("音樂背景", bg_menu),
+        pystray.MenuItem("立即更新天氣", on_refresh_weather),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Set ESP32 Wi-Fi...", on_set_wifi),
-        pystray.MenuItem("Open Log", on_open_log),
-        pystray.MenuItem("Quit", on_quit),
+        pystray.MenuItem("設定 ESP32 Wi-Fi...", lambda icon, item: open_wifi_dialog()),
+        pystray.MenuItem("開啟紀錄檔", on_open_log),
+        pystray.MenuItem("結束", on_quit),
     )
     _tray_icon = pystray.Icon("NowPlayingPC", make_tray_icon(False), "NowPlaying - Starting...", menu)
     _tray_icon.run()

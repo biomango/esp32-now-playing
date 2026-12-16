@@ -16,6 +16,10 @@
 //   tipo 6: franja de portada: uint16 y, uint16 h, ART * h * 2 bytes RGB565 LE
 //   tipo 7: ping (len 0)
 //   tipo 8: guardar Wi-Fi: UTF-8 "ssid\npassword" (se guarda en NVS y conecta)
+//   tipo 9: banner de texto anti-aliased (4-bit alpha, TEXT_W * TEXT_H / 2 bytes)
+//   tipo 10/11/12: carga de video en bucle (PSRAM) y modo CD/video
+//   tipo 13: cambiar pantalla activa, 1 byte: 0 = AI Usage, 1 = Music, 2 = Weather
+//   tipo 14: franja de pantalla clima: uint16 y, uint16 h, LCD_WIDTH * h * 2 bytes RGB565 LE
 //
 // Protocolo ESP32 -> PC (1 byte):
 //   0x06: ACK
@@ -31,7 +35,7 @@
 #include <Preferences.h>
 #define XPOWERS_CHIP_AXP2101
 #include <XPowersLib.h>
-#include "TouchDrvCSTXXX.hpp"
+#include "TouchDrvCST.hpp"
 #include "pin_config.h"
 
 #define ART 200
@@ -54,6 +58,10 @@
 #define BTN_NEXT_X 330
 #define BTN_MUSIC_Y 382
 #define BTN_IDLE_Y  412
+
+#define PAGE_USAGE   0
+#define PAGE_MUSIC   1
+#define PAGE_WEATHER 2
 
 #define CMD_PREV 0x11
 #define CMD_PLAY 0x12
@@ -84,8 +92,6 @@ static uint8_t gTouchAddr = 0;
 static bool gTouchIsCst820 = false;
 static volatile bool gTouchIrq = false;
 static void IRAM_ATTR touchIsr() { gTouchIrq = true; }
-static int16_t lastTapX = -1, lastTapY = -1;
-static uint32_t tapRingUntil = 0;
 
 // Wi-Fi TCP + descubrimiento UDP
 static WiFiServer tcpServer(TCP_PORT);
@@ -94,10 +100,11 @@ static WiFiUDP udp;
 static bool wifiConfigured = false;
 static bool wifiWasConnected = false;
 static uint32_t lastBeaconMs = 0;
-static Stream *activeLink = &Serial;
 
-// artBuf (200x200 = 80 KB) y textAlpha (14 KB) en SRAM interna
+// artBuf (200x200 = 80 KB) y textAlpha (14 KB) en SRAM interna; weatherBuf en PSRAM
 static uint16_t *artBuf = nullptr;
+static uint16_t *weatherBuf = nullptr;
+static bool hasWeather = false;
 static uint8_t textAlpha[(TEXT_W * TEXT_H) / 2];
 static bool hasTextImg = false;
 static uint16_t lineBuf[LCD_WIDTH];
@@ -105,7 +112,9 @@ static uint16_t vidSrcRow[ART];
 static int16_t circleX0[LCD_HEIGHT], circleX1[LCD_HEIGHT];
 static uint8_t scaleMap[LCD_WIDTH];
 static bool hasArt = false;
-static bool playing = false;
+static bool musicPlaying = false;
+static uint8_t activePage = PAGE_USAGE;
+static bool pageExplicit = false;
 static String curTitle, curArtist;
 static String fitTitle, fitArtist;
 static int titleX = 36, artistX = 36;
@@ -332,11 +341,6 @@ static void drawControls(int cy, bool isPlaying) {
   // Next (>|)
   gfx->fillTriangle(BTN_NEXT_X - 12, cy - 12, BTN_NEXT_X - 12, cy + 12, BTN_NEXT_X + 10, cy, cNext);
   gfx->fillRect(BTN_NEXT_X + 12, cy - 12, 4, 24, cNext);
-
-  if (lastTapX >= 0 && millis() < tapRingUntil) {
-    gfx->drawCircle(lastTapX, lastTapY, 18, 0x07FF);
-    gfx->drawCircle(lastTapX, lastTapY, 17, 0x07FF);
-  }
 }
 
 static void drawTitleOverlay() {
@@ -350,7 +354,7 @@ static void drawTitleOverlay() {
     gfx->setCursor(artistX, 324);
     gfx->print(fitArtist);
   }
-  drawControls(BTN_MUSIC_Y, true);
+  drawControls(BTN_MUSIC_Y, musicPlaying);
 }
 
 // Dibuja portada giratoria o frame de video en bucle en el buffer libre.
@@ -383,6 +387,10 @@ static void renderMusicFrame() {
           if (a) row[tx] = blendTo(0, a, tr, tg, tb);
         }
       }
+    } else if (curTitle.length() == 0) {
+      gfx->setFont(u8g2_font_helvB18_tr);
+      gfx->setTextSize(1);
+      drawCentered("Spotify Idle", 215, 0x7BEF, 300);
     }
     drawTitleOverlay();
     submitFlush(gfx);
@@ -399,32 +407,16 @@ static void renderMusicFrame() {
   submitFlush(gfx);
 }
 
-static const char *resetReasonStr() {
-  switch (esp_reset_reason()) {
-    case ESP_RST_POWERON:  return "PWR";
-    case ESP_RST_EXT:      return "EXT";
-    case ESP_RST_SW:       return "SW";
-    case ESP_RST_PANIC:    return "PANIC";
-    case ESP_RST_INT_WDT:  return "IWDT";
-    case ESP_RST_TASK_WDT: return "TWDT";
-    case ESP_RST_WDT:      return "WDT";
-    case ESP_RST_BROWNOUT: return "BROWN";
-    case ESP_RST_USB:      return "USB";
-    default:               return "OTH";
-  }
-}
-
-// Pantalla de cuota IA (cuando no suena musica): Wi-Fi + AI activo + 4 barras + controles.
+// Pantalla de cuota IA: Wi-Fi + AI activo + 4 barras + controles.
 static void usageDraw() {
   gfx->fillScreen(RGB565_BLACK);
 
-  // Estado de red + chip tactil arriba en pequeno
+  // Estado de red arriba en pequeno
   gfx->setFont(u8g2_font_helvR12_tr);
   gfx->setTextSize(1);
   String netInfo = (WiFi.status() == WL_CONNECTED)
                    ? ("WiFi " + WiFi.localIP().toString())
                    : (wifiConfigured ? "WiFi..." : "USB");
-  netInfo += gTouchAddr ? (" | TP:" + String(gTouchAddr, HEX)) : " | TP:--";
   drawCentered(netInfo, 38, 0x632C, 290);
 
   gfx->setFont(u8g2_font_helvB18_tr);
@@ -466,7 +458,7 @@ static void usageDraw() {
   if (pos >= (int)usageTxt.length()) {
     gfx->setFont(u8g2_font_helvB14_tr);
     drawCentered("Waiting for data...", 225, 0x7BEF, 340);
-    drawControls(BTN_IDLE_Y, false);
+    drawControls(BTN_IDLE_Y, musicPlaying);
     return;
   }
 
@@ -511,13 +503,45 @@ static void usageDraw() {
     y += 61;
     rows++;
   }
-  drawControls(BTN_IDLE_Y, false);
+  drawControls(BTN_IDLE_Y, musicPlaying);
 }
 
 static void usageScreen() {
   gfx = (gfx == gfx0) ? gfx1 : gfx0;
   usageDraw();
   submitFlush(gfx);
+}
+
+static void weatherScreen() {
+  gfx = (gfx == gfx0) ? gfx1 : gfx0;
+  uint16_t *fb = gfx->getFramebuffer();
+  if (hasWeather && weatherBuf && fb) {
+    memcpy(fb, weatherBuf, (size_t)LCD_WIDTH * LCD_HEIGHT * sizeof(uint16_t));
+  } else {
+    gfx->fillScreen(RGB565_BLACK);
+    gfx->setFont(u8g2_font_helvB18_tr);
+    gfx->setTextSize(1);
+    drawCentered("Weather", 190, 0x7BEF, 300);
+    gfx->setFont(u8g2_font_helvB14_tr);
+    drawCentered("Loading...", 235, 0x9CF3, 300);
+  }
+  drawControls(BTN_IDLE_Y, musicPlaying);
+  submitFlush(gfx);
+}
+
+static void renderActivePage() {
+  if (activePage == PAGE_MUSIC) {
+    waitFlush();
+    gfx0->fillScreen(RGB565_BLACK);
+    gfx1->fillScreen(RGB565_BLACK);
+    lastRotMs = millis();
+    lastVidMs = millis();
+    renderMusicFrame();
+  } else if (activePage == PAGE_WEATHER) {
+    weatherScreen();
+  } else {
+    usageScreen();
+  }
 }
 
 static void startWifi(const String &ssid, const String &pass) {
@@ -548,11 +572,11 @@ static void pollWifi() {
     tcpServer.setNoDelay(true);
     udp.begin(UDP_PORT);
     Serial.printf("NowPlaying: WiFi IP %s\n", WiFi.localIP().toString().c_str());
-    if (!playing) usageScreen();
+    if (activePage == PAGE_USAGE) usageScreen();
   } else if (!conn && wifiWasConnected) {
     wifiWasConnected = false;
     if (wifiClient) wifiClient.stop();
-    if (!playing) usageScreen();
+    if (activePage == PAGE_USAGE) usageScreen();
   }
   if (!conn) return;
 
@@ -561,7 +585,6 @@ static void pollWifi() {
     if (wifiClient) wifiClient.stop();
     wifiClient = tcpServer.available();
     wifiClient.setNoDelay(true);
-    activeLink = &wifiClient;
   }
 
   // Responder a descubrimiento UDP o emitir beacon cada 2 s si no hay cliente TCP
@@ -652,11 +675,7 @@ static void pollTouch() {
     x = constrain(x, 0, LCD_WIDTH - 1);
     y = constrain(y, 0, LCD_HEIGHT - 1);
 
-    lastTapX = x;
-    lastTapY = y;
-    tapRingUntil = now + 260;
-
-    int minY = playing ? 300 : 340;
+    int minY = (activePage == PAGE_MUSIC) ? 300 : 340;
     if (y >= minY) {
       lastTapMs = now;
       if (x < 185) {
@@ -670,8 +689,10 @@ static void pollTouch() {
         sendCtrlCmd(CMD_NEXT);
       }
       activeBtnUntil = now + 220;
+      if (activePage == PAGE_WEATHER) weatherScreen();
+      else if (activePage == PAGE_USAGE) usageScreen();
+      else renderMusicFrame();
     }
-    if (!playing) usageScreen();
   }
   wasPressed = pressed;
 }
@@ -684,7 +705,6 @@ static void handleStream(Stream *link) {
   if (!readN(link, hdr, 5)) return;
   uint8_t type = hdr[0];
   uint32_t len = hdr[1] | (hdr[2] << 8) | (hdr[3] << 16) | ((uint32_t)hdr[4] << 24);
-  activeLink = link;
 
   if (type == 1 && len < 1024) {
     static char txt[1025];
@@ -695,7 +715,7 @@ static void handleStream(Stream *link) {
     curTitle = nl < 0 ? s : s.substring(0, nl);
     curArtist = nl < 0 ? "" : s.substring(nl + 1);
     cacheMusicText();
-    if (playing) renderMusicFrame();
+    if (activePage == PAGE_MUSIC) renderMusicFrame();
     link->write(0x06);
   } else if (type == 6 && len >= 4) {
     uint8_t sh[4];
@@ -709,10 +729,12 @@ static void handleStream(Stream *link) {
         hasArt = true;
         angleDeg = 0.0f;
         lastRotMs = millis();
-        waitFlush();
-        gfx0->fillScreen(RGB565_BLACK);
-        gfx1->fillScreen(RGB565_BLACK);
-        if (playing) renderMusicFrame();
+        if (activePage == PAGE_MUSIC) {
+          waitFlush();
+          gfx0->fillScreen(RGB565_BLACK);
+          gfx1->fillScreen(RGB565_BLACK);
+          renderMusicFrame();
+        }
       }
       link->write(0x06);
     } else {
@@ -765,46 +787,77 @@ static void handleStream(Stream *link) {
     displayMode = (mode != 0) ? 1 : 0;
     vidCurFrame = 0;
     lastVidMs = millis();
-    waitFlush();
-    gfx0->fillScreen(RGB565_BLACK);
-    gfx1->fillScreen(RGB565_BLACK);
-    if (playing) renderMusicFrame();
+    if (activePage == PAGE_MUSIC) {
+      waitFlush();
+      gfx0->fillScreen(RGB565_BLACK);
+      gfx1->fillScreen(RGB565_BLACK);
+      renderMusicFrame();
+    }
     link->write(0x06);
+  } else if (type == 13 && len == 1) {
+    uint8_t pg;
+    if (!readN(link, &pg, 1)) return;
+    if (pg > PAGE_WEATHER) pg = PAGE_USAGE;
+    pageExplicit = true;
+    if (pg != activePage) {
+      activePage = pg;
+      renderActivePage();
+    }
+    link->write(0x06);
+  } else if (type == 14 && len >= 4) {
+    uint8_t sh[4];
+    if (!readN(link, sh, 4)) return;
+    uint16_t sy = sh[0] | (sh[1] << 8);
+    uint16_t shh = sh[2] | (sh[3] << 8);
+    if (weatherBuf && len == 4 + (uint32_t)LCD_WIDTH * shh * 2 && sy + shh <= LCD_HEIGHT) {
+      if (!readN(link, (uint8_t *)(weatherBuf + (size_t)sy * LCD_WIDTH), (size_t)LCD_WIDTH * shh * 2)) return;
+      if (sy + shh >= LCD_HEIGHT) {
+        hasWeather = true;
+        if (activePage == PAGE_WEATHER) weatherScreen();
+      }
+      link->write(0x06);
+    } else {
+      uint32_t rem = len - 4;
+      uint8_t d;
+      while (rem-- && readN(link, &d, 1)) {}
+    }
   } else if (type == 4 && len < 1024) {
     static char u[1025];
     if (!readN(link, (uint8_t *)u, len)) return;
     u[len] = 0;
     usageTxt = String(u);
-    if (!playing) usageScreen();
+    if (activePage == PAGE_USAGE) usageScreen();
     link->write(0x06);
   } else if (type == 5 && len == 1) {
     uint8_t st;
     if (!readN(link, &st, 1)) return;
     bool now = st != 0;
-    if (now != playing) {
-      playing = now;
-      if (!playing) {
-        usageScreen();
-      } else {
-        waitFlush();
-        gfx0->fillScreen(RGB565_BLACK);
-        gfx1->fillScreen(RGB565_BLACK);
+    if (now != musicPlaying) {
+      musicPlaying = now;
+      if (!pageExplicit) {
+        activePage = musicPlaying ? PAGE_MUSIC : PAGE_USAGE;
+        renderActivePage();
+      } else if (activePage == PAGE_MUSIC) {
         lastRotMs = millis();
         lastVidMs = millis();
         renderMusicFrame();
+      } else if (activePage == PAGE_WEATHER) {
+        weatherScreen();
+      } else {
+        usageScreen();
       }
     }
     link->write(0x06);
   } else if (type == 3 && len == 0) {
     hasArt = false;
-    if (playing) renderMusicFrame();
+    if (activePage == PAGE_MUSIC) renderMusicFrame();
     link->write(0x06);
   } else if (type == 7 && len == 0) {
     link->write(0x06);
   } else if (type == 9 && len == sizeof(textAlpha)) {
     if (!readN(link, textAlpha, sizeof(textAlpha))) return;
     hasTextImg = true;
-    if (playing) renderMusicFrame();
+    if (activePage == PAGE_MUSIC) renderMusicFrame();
     link->write(0x06);
   } else if (type == 8 && len < 256) {
     static char wbuf[257];
@@ -822,7 +875,7 @@ static void handleStream(Stream *link) {
     }
     link->write(0x06);
     startWifi(ssid, pass);
-    if (!playing) usageScreen();
+    if (activePage == PAGE_USAGE) usageScreen();
   } else {
     uint8_t d;
     while (len-- && readN(link, &d, 1)) {}
@@ -848,6 +901,7 @@ void setup() {
 
   artBuf = (uint16_t *)heap_caps_malloc((size_t)ART * ART * sizeof(uint16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (!artBuf) artBuf = (uint16_t *)ps_malloc((size_t)ART * ART * sizeof(uint16_t));
+  weatherBuf = (uint16_t *)ps_malloc((size_t)LCD_WIDTH * LCD_HEIGHT * sizeof(uint16_t));
   for (int i = 0; i < LCD_WIDTH; i++) {
     scaleMap[i] = (uint8_t)((i * ART) / LCD_WIDTH);
   }
@@ -910,21 +964,14 @@ void loop() {
 
   pollTouch();
 
-  if (!playing) {
-    uint32_t now = millis();
-    bool needRedraw = false;
-    if (activeBtn && now >= activeBtnUntil) {
-      activeBtn = 0;
-      needRedraw = true;
-    }
-    if (lastTapX >= 0 && now >= tapRingUntil) {
-      lastTapX = -1;
-      needRedraw = true;
-    }
-    if (needRedraw) usageScreen();
+  if (activeBtn && millis() >= activeBtnUntil) {
+    activeBtn = 0;
+    if (activePage == PAGE_WEATHER) weatherScreen();
+    else if (activePage == PAGE_USAGE) usageScreen();
+    else renderMusicFrame();
   }
 
-  if (playing) {
+  if (activePage == PAGE_MUSIC && musicPlaying) {
     uint32_t now = millis();
     if (displayMode == 1 && vidBuf && vidLoadedFrames > 0) {
       uint32_t period = 1000 / max((uint16_t)1, vidFps);
