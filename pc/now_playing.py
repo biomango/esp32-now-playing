@@ -6,6 +6,7 @@ weather to the ESP32-S3 over USB serial or Wi-Fi TCP, with Auto/Manual screen
 switching, customizable screen carousel, and touch playback controls.
 """
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from datetime import datetime, timezone
 from io import BytesIO
@@ -13,6 +14,7 @@ import json
 import logging
 import math
 import os
+import re
 import select
 import shutil
 import socket
@@ -50,6 +52,10 @@ TEXT_H = 74
 TEXT_SPLIT = 42
 USAGE_EVERY = 20  # seconds between `agy usage --json` polls
 WEATHER_EVERY = 600  # seconds between weather refreshes
+STOCK_EVERY = 60  # seconds between stock/crypto refreshes
+MAX_STOCK_SYMBOLS = 20
+STOCKS_PER_PAGE = 4
+DEFAULT_STOCK_SYMBOLS = ["2330", "NVDA", "BTC", "ETH"]
 ESPRESSIF_VID = 0x303A
 BRIDGE_VIDS = {0x10C4, 0x1A86, 0x0403}  # CP210x, CH340/CH343, FTDI
 
@@ -59,8 +65,9 @@ UDP_PORT = 5679
 PAGE_USAGE = 0
 PAGE_MUSIC = 1
 PAGE_WEATHER = 2
-PAGE_KEY_TO_ID = {"usage": PAGE_USAGE, "music": PAGE_MUSIC, "weather": PAGE_WEATHER}
-ALL_PAGE_KEYS = ["music", "usage", "weather"]
+PAGE_STOCK = 3
+PAGE_KEY_TO_ID = {"usage": PAGE_USAGE, "music": PAGE_MUSIC, "weather": PAGE_WEATHER, "stock": PAGE_STOCK}
+ALL_PAGE_KEYS = ["music", "usage", "weather", "stock"]
 
 CMD_PREV = 0x11
 CMD_PLAY = 0x12
@@ -70,10 +77,12 @@ CMD_VOLUP = 0x15
 CMD_SWIPE_USAGE = 0x16
 CMD_SWIPE_MUSIC = 0x17
 CMD_SWIPE_WEATHER = 0x18
+CMD_SWIPE_STOCK = 0x19
 SWIPE_CMD_TO_PAGE = {
     CMD_SWIPE_USAGE: "usage",
     CMD_SWIPE_MUSIC: "music",
     CMD_SWIPE_WEATHER: "weather",
+    CMD_SWIPE_STOCK: "stock",
 }
 ALL_TOUCH_CMDS = (
     CMD_PREV,
@@ -84,6 +93,7 @@ ALL_TOUCH_CMDS = (
     CMD_SWIPE_USAGE,
     CMD_SWIPE_MUSIC,
     CMD_SWIPE_WEATHER,
+    CMD_SWIPE_STOCK,
 )
 
 VK_VOLUME_DOWN = 0xAE
@@ -115,6 +125,7 @@ _pending_wifi_creds: tuple[str, str] | None = None
 _pending_mode_sync = False
 _pending_video_path: str | None = None
 _pending_weather_refresh = False
+_pending_stock_refresh = False
 _pending_page_recalc = False
 _pending_brightness: int | None = None
 _settings_win_open = False
@@ -122,17 +133,25 @@ _state_lock = threading.Lock()
 _display_mode = "cd"  # "cd" or "video"
 _video_path: str | None = None
 _switch_mode = "auto"  # "auto" or "manual"
-_manual_page = "music"  # "music", "usage", or "weather"
+_manual_page = "music"  # "music", "usage", "weather", or "stock"
 _carousel_enabled = True
 _carousel_interval = 15  # seconds (3..3600)
-_carousel_pages = ["music", "usage", "weather"]
+_carousel_pages = list(ALL_PAGE_KEYS)
 _weather_city = ""  # "" = auto-detect current region
+_stock_symbols: list[str] = list(DEFAULT_STOCK_SYMBOLS)
 _brightness = 70  # percent (5..100)
 
 _cached_weather_rgb565: bytes | None = None
 _cached_weather_info: dict | None = None
 _cached_weather_city: str | None = None
 _cached_weather_ts: float = 0.0
+
+_cached_stock_pages: list[bytes] = []
+_cached_stock_quotes: list[dict] = []
+_cached_stock_key: tuple[str, ...] = ()
+_cached_stock_ts: float = 0.0
+_last_good_quotes: dict[str, dict] = {}
+_resolved_yf_sym: dict[str, str] = {}
 
 
 def load_config() -> dict:
@@ -167,6 +186,31 @@ def normalize_carousel_pages(pages) -> list[str]:
     return cleaned if cleaned else list(ALL_PAGE_KEYS)
 
 
+def parse_stock_symbols(raw, max_count: int | None = MAX_STOCK_SYMBOLS) -> list[str]:
+    if isinstance(raw, (list, tuple)):
+        parts = [str(x) for x in raw]
+    elif isinstance(raw, str):
+        parts = re.split(r"[\s,;，；、]+", raw)
+    else:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in parts:
+        s = p.strip().upper()
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+        if max_count is not None and len(out) >= max_count:
+            break
+    return out
+
+
+def normalize_stock_symbols(val) -> list[str]:
+    syms = parse_stock_symbols(val, MAX_STOCK_SYMBOLS)
+    return syms if syms else list(DEFAULT_STOCK_SYMBOLS)
+
+
 def normalize_brightness(val, default: int = 70) -> int:
     try:
         pct = int(val)
@@ -191,6 +235,7 @@ def persist_settings():
             "carousel_interval": _carousel_interval,
             "carousel_pages": list(_carousel_pages),
             "weather_city": _weather_city,
+            "stock_symbols": list(_stock_symbols),
             "brightness": _brightness,
         }
     cfg = load_config()
@@ -400,16 +445,33 @@ def set_status(text: str, connected: bool | None = None):
             pass
 
 
+def _hidden_subprocess_kwargs(is_agy: bool = False) -> dict:
+    kw: dict = {"stdin": subprocess.DEVNULL}
+    if sys.platform == "win32":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
+        si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+        kw["startupinfo"] = si
+    if is_agy:
+        env = os.environ.copy()
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+        kw["env"] = env
+        kw["cwd"] = tempfile.gettempdir()
+    return kw
+
+
 def find_agy() -> str | None:
-    exe = shutil.which("agy")
+    exe = shutil.which("agy.exe")
     if exe:
         return exe
     local = os.environ.get("LOCALAPPDATA")
     if local:
-        cand = os.path.join(local, "agy", "bin", "agy.exe")
-        if os.path.isfile(cand):
-            return cand
-    return None
+        for rel in (("agy", "bin", "agy.exe"), ("Antigravity", "agy.exe")):
+            cand = os.path.join(local, *rel)
+            if os.path.isfile(cand):
+                return cand
+    return shutil.which("agy")
 
 
 def _fmt_reset(iso_str: str) -> str:
@@ -466,13 +528,12 @@ def read_usage() -> tuple[str | None, str | None]:
             log.info("AI usage: 'agy' CLI not found.")
             _agy_warned = True
         return None, None
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     r = subprocess.run(
         [exe, "usage", "--json"],
         capture_output=True,
         text=True,
         timeout=60,
-        creationflags=flags,
+        **_hidden_subprocess_kwargs(is_agy=True),
     )
     if r.returncode != 0:
         log.warning("agy usage failed: %s", (r.stderr or r.stdout)[:200].strip())
@@ -512,8 +573,56 @@ def read_usage() -> tuple[str | None, str | None]:
     return "\n".join(lines), active_grp
 
 
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", ctypes.c_uint32),
+        ("cntUsage", ctypes.c_uint32),
+        ("th32ProcessID", ctypes.c_uint32),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", ctypes.c_uint32),
+        ("cntThreads", ctypes.c_uint32),
+        ("th32ParentProcessID", ctypes.c_uint32),
+        ("pcPriClassBase", ctypes.c_int32),
+        ("dwFlags", ctypes.c_uint32),
+        ("szExeFile", ctypes.c_wchar * 260),
+    ]
+
+
+def _list_process_names_win32() -> set[str]:
+    names: set[str] = set()
+    if sys.platform != "win32":
+        return names
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = ctypes.c_int
+        k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32NextW.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+
+        invalid = ctypes.c_void_p(-1).value
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not snap or snap == invalid:
+            return names
+        try:
+            pe = _PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(pe))
+            while ok:
+                if pe.szExeFile:
+                    names.add(pe.szExeFile.lower())
+                ok = k32.Process32NextW(snap, ctypes.byref(pe))
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:
+        pass
+    return names
+
+
 def read_active_ai(consuming_group: str | None = None) -> tuple[int, str]:
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     active_titles: list[str] = []
     exe = find_agy()
     if exe:
@@ -523,7 +632,7 @@ def read_active_ai(consuming_group: str | None = None) -> tuple[int, str]:
                 capture_output=True,
                 text=True,
                 timeout=15,
-                creationflags=flags,
+                **_hidden_subprocess_kwargs(is_agy=True),
             )
             if r.returncode == 0:
                 for line in r.stdout.splitlines():
@@ -557,25 +666,10 @@ def read_active_ai(consuming_group: str | None = None) -> tuple[int, str]:
         "codex.exe": "Codex",
     }
     found: list[str] = []
-    try:
-        r = subprocess.run(
-            ["tasklist", "/FO", "CSV", "/NH"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            creationflags=flags,
-        )
-        if r.returncode == 0:
-            seen = set()
-            for line in r.stdout.splitlines():
-                if not line.startswith('"'):
-                    continue
-                name = line.split('"', 2)[1].lower()
-                if name in known and name not in seen:
-                    seen.add(name)
-                    found.append(known[name])
-    except Exception:
-        pass
+    procs = _list_process_names_win32()
+    for exe_name, disp in known.items():
+        if exe_name in procs:
+            found.append(disp)
 
     if found:
         return len(found), "Running: " + ", ".join(found[:3])
@@ -1266,6 +1360,334 @@ def send_weather(link, rgb565: bytes) -> bool:
     return True
 
 
+KNOWN_CRYPTO = {
+    "BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "ADA", "AVAX", "DOT", "LINK",
+    "LTC", "MATIC", "POL", "UNI", "ATOM", "TON", "TRX", "SHIB", "SUI", "PEPE",
+    "ARB", "OP", "NEAR", "APT", "FIL", "BCH", "XLM", "HBAR", "USDT", "USDC",
+}
+
+STOCK_NAMES_ZH = {
+    "2330": "台積電", "2317": "鴻海", "2454": "聯發科", "2308": "台達電",
+    "2382": "廣達", "2881": "富邦金", "2882": "國泰金", "2891": "中信金",
+    "2412": "中華電", "2303": "聯電", "3711": "日月光", "2603": "長榮",
+    "3231": "緯創", "2357": "華碩", "3008": "大立光", "2379": "瑞昱",
+    "0050": "台灣50", "0056": "高股息", "00878": "國泰永續", "00919": "群益高息",
+    "006208": "富邦台50", "00713": "台灣高息", "00929": "復華高息", "00679B": "美債20年",
+    "^TWII": "加權指數",
+    "NVDA": "輝達", "AAPL": "蘋果", "TSLA": "特斯拉", "MSFT": "微軟",
+    "GOOG": "Alphabet", "GOOGL": "Alphabet", "AMZN": "亞馬遜", "META": "Meta",
+    "AMD": "超微", "TSM": "台積電ADR", "INTC": "英特爾", "AVGO": "博通",
+    "QQQ": "那指100", "SPY": "標普500", "VOO": "Vanguard", "NFLX": "網飛",
+    "BTC": "比特幣", "ETH": "以太幣", "SOL": "索拉納", "BNB": "幣安幣",
+    "XRP": "瑞波幣", "DOGE": "狗狗幣", "ADA": "艾達幣", "SUI": "Sui",
+    "TON": "Toncoin", "AVAX": "雪崩幣", "LINK": "Chainlink", "LTC": "萊特幣",
+    "SHIB": "柴犬幣", "PEPE": "Pepe",
+}
+
+
+def resolve_stock_spec(sym: str) -> tuple[str, str, list[str]]:
+    s = sym.strip().upper()
+    if s.endswith(".TW") or s.endswith(".TWO"):
+        return s.split(".", 1)[0], "tw", [s]
+    if s.endswith("-USD") or s.endswith("-USDT") or s.endswith("-TWD"):
+        return s.split("-", 1)[0], "crypto", [s]
+    if re.fullmatch(r"\d{4,6}[A-Z]?", s):
+        return s, "tw", [f"{s}.TW", f"{s}.TWO"]
+    if s.startswith("^"):
+        disp = "加權指數" if s == "^TWII" else s
+        return disp, ("tw" if s == "^TWII" else "us"), [s]
+    if s in KNOWN_CRYPTO:
+        return s, "crypto", [f"{s}-USD"]
+    return s, "us", [s]
+
+
+def _fetch_yf_chart(yf_sym: str) -> dict | None:
+    qsym = urllib.parse.quote(yf_sym, safe="")
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        url = f"https://{host}/v8/finance/chart/{qsym}?range=1d&interval=15m&includePrePost=false"
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) NowPlayingPC/1.0",
+                    "Accept": "application/json",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=7) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            res = (data.get("chart") or {}).get("result")
+            if isinstance(res, list) and res:
+                return res[0]
+        except Exception:
+            continue
+    return None
+
+
+def _fetch_single_quote(raw_sym: str) -> dict:
+    disp, mkt, cands = resolve_stock_spec(raw_sym)
+    cached_yf = _resolved_yf_sym.get(raw_sym)
+    if cached_yf and cached_yf in cands:
+        cands = [cached_yf] + [c for c in cands if c != cached_yf]
+
+    for yf_sym in cands:
+        res = _fetch_yf_chart(yf_sym)
+        if not res:
+            continue
+        meta = res.get("meta") or {}
+        quote_list = ((res.get("indicators") or {}).get("quote") or [{}])[0]
+        closes = [float(x) for x in (quote_list.get("close") or []) if isinstance(x, (int, float))]
+
+        price = meta.get("regularMarketPrice")
+        if not isinstance(price, (int, float)) and closes:
+            price = closes[-1]
+        if not isinstance(price, (int, float)):
+            continue
+
+        prev = meta.get("previousClose")
+        if not isinstance(prev, (int, float)) or prev <= 0:
+            prev = meta.get("chartPreviousClose")
+        if not isinstance(prev, (int, float)) or prev <= 0:
+            prev = closes[0] if closes else price
+
+        pts = closes if len(closes) >= 2 else [float(prev), float(price)]
+        pct = ((float(price) - float(prev)) / float(prev) * 100.0) if prev else 0.0
+        currency = str(meta.get("currency") or ("TWD" if mkt == "tw" else "USD")).upper()
+        api_name = str(meta.get("shortName") or meta.get("longName") or "").strip()
+        zh_name = STOCK_NAMES_ZH.get(raw_sym) or STOCK_NAMES_ZH.get(disp)
+        name = zh_name or api_name or disp
+
+        _resolved_yf_sym[raw_sym] = yf_sym
+        q = {
+            "raw": raw_sym,
+            "sym": disp,
+            "market": mkt,
+            "name": name,
+            "price": float(price),
+            "prev": float(prev),
+            "pct": float(pct),
+            "currency": currency,
+            "pts": pts,
+        }
+        _last_good_quotes[raw_sym] = q
+        return q
+
+    if raw_sym in _last_good_quotes:
+        return _last_good_quotes[raw_sym]
+    return {
+        "raw": raw_sym,
+        "sym": disp,
+        "market": mkt,
+        "name": STOCK_NAMES_ZH.get(disp, disp),
+        "price": None,
+        "prev": None,
+        "pct": None,
+        "currency": "TWD" if mkt == "tw" else "USD",
+        "pts": [],
+    }
+
+
+def fetch_stocks(symbols: list[str]) -> list[dict]:
+    syms = normalize_stock_symbols(symbols)[:MAX_STOCK_SYMBOLS]
+    with ThreadPoolExecutor(max_workers=min(5, len(syms))) as pool:
+        quotes = list(pool.map(_fetch_single_quote, syms))
+    return quotes
+
+
+def _fmt_stock_price(val: float | None, market: str) -> str:
+    if val is None:
+        return "--"
+    if val >= 10000:
+        return f"{val:,.0f}"
+    if val >= 1000:
+        if market == "tw" or abs(val - round(val)) < 0.05:
+            return f"{val:,.0f}"
+        return f"{val:,.1f}"
+    if val >= 100:
+        return f"{val:,.1f}"
+    if val >= 1:
+        return f"{val:.2f}"
+    if val >= 0.01:
+        return f"{val:.4f}"
+    return f"{val:.6f}"
+
+
+def render_stock_page(items: list[dict], page_idx: int, total_pages: int) -> bytes:
+    t = np.linspace(0.0, 1.0, LCD_SIZE)
+    c_top, c_mid, c_bot = (10, 17, 31), (6, 9, 17), (0, 0, 0)
+    grad = np.zeros((LCD_SIZE, LCD_SIZE, 3), dtype=np.float32)
+    for ch in range(3):
+        col = np.interp(t, [0.0, 0.75, 1.0], [c_top[ch], c_mid[ch], c_bot[ch]])
+        grad[:, :, ch] = col[:, None]
+
+    # Bottom darkening for touch controls
+    vig_t = np.clip((np.arange(LCD_SIZE) - 348) / 95.0, 0.0, 1.0)[:, None, None]
+    arr = grad * (1.0 - 0.85 * vig_t)
+    canvas = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGB").convert("RGBA")
+
+    card_layer = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 0))
+    chart_layer = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 0))
+    shadow_layer = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 0))
+    text_layer = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 0))
+
+    cd = ImageDraw.Draw(card_layer)
+    chd = ImageDraw.Draw(chart_layer)
+    sd = ImageDraw.Draw(shadow_layer)
+    td = ImageDraw.Draw(text_layer)
+
+    f_hdr = _load_font(18, bold=True)
+    f_sym = _load_font(18, bold=True)
+    f_mkt = _load_font(11, bold=True)
+    f_name = _load_font(13, bold=True)
+    f_price = _load_font(20, bold=True)
+    f_prev = _load_font(13, bold=True)
+    f_pct = _load_font(13, bold=True)
+
+    def draw_txt(xy, text, font, fill=(255, 255, 255, 255), shadow_off=(1, 2), shadow_alpha=185):
+        sd.text(
+            (xy[0] + shadow_off[0], xy[1] + shadow_off[1]),
+            text,
+            fill=(0, 0, 0, shadow_alpha),
+            font=font,
+        )
+        td.text(xy, text, fill=fill, font=font)
+
+    def draw_centered_in_box(layer_draw, box, text, font, fill):
+        bx0, by0, bx1, by1 = td.textbbox((0, 0), text, font=font)
+        tw = bx1 - bx0
+        th = by1 - by0
+        tx = box[0] + (box[2] - box[0] - tw) / 2 - bx0
+        ty = box[1] + (box[3] - box[1] - th) / 2 - by0
+        layer_draw.text((tx, ty), text, fill=fill, font=font)
+
+    hdr = "自選行情" if total_pages <= 1 else f"自選行情  ·  第 {page_idx + 1}/{total_pages} 頁"
+    hw = td.textlength(hdr, font=f_hdr)
+    draw_txt(((LCD_SIZE - hw) / 2, 36), hdr, f_hdr, fill=(230, 240, 255, 255))
+
+    mkt_meta = {
+        "tw": ("台", (29, 78, 216, 255)),
+        "us": ("美", (15, 118, 110, 255)),
+        "crypto": ("幣", (180, 83, 9, 255)),
+    }
+
+    for idx, q in enumerate(items[:STOCKS_PER_PAGE]):
+        x0, x1 = 70, 396
+        y0 = 72 + idx * 69
+        y1 = y0 + 63
+
+        cd.rounded_rectangle(
+            (x0, y0, x1, y1),
+            radius=18,
+            fill=(255, 255, 255, 24),
+            outline=(255, 255, 255, 68),
+            width=1,
+        )
+
+        # Left column: symbol + market tag + Chinese/short name
+        lx = x0 + 14
+        sym_txt = _fit_ttf(td, str(q.get("sym", "")), f_sym, 72)
+        draw_txt((lx, y0 + 7), sym_txt, f_sym, fill=(255, 255, 255, 255))
+        sym_w = td.textlength(sym_txt, font=f_sym)
+        tag_lbl, tag_col = mkt_meta.get(q.get("market", "us"), ("美", (15, 118, 110, 255)))
+        tag_x = lx + sym_w + 5
+        if tag_x + 18 <= x0 + 100:
+            cd.rounded_rectangle((tag_x, y0 + 9, tag_x + 18, y0 + 26), radius=4, fill=tag_col)
+            draw_centered_in_box(td, (tag_x, y0 + 9, tag_x + 18, y0 + 26), tag_lbl, f_mkt, (255, 255, 255, 255))
+
+        name_txt = _fit_ttf(td, str(q.get("name", "")), f_name, 86)
+        draw_txt((lx, y0 + 37), name_txt, f_name, fill=(203, 224, 255, 255), shadow_off=(1, 1))
+
+        # Taiwan convention: red up, green down
+        pct = q.get("pct")
+        if pct is None:
+            line_col = (148, 163, 184, 255)
+            pill_col = (75, 85, 99, 255)
+            pct_str = "--"
+        elif pct >= 0:
+            line_col = (255, 82, 82, 255)
+            pill_col = (209, 38, 56, 255)
+            pct_str = f"+{pct:.2f}%"
+        else:
+            line_col = (38, 232, 126, 255)
+            pill_col = (17, 139, 73, 255)
+            pct_str = f"{pct:.2f}%"
+
+        # Center column: mini sparkline + dashed previous-close baseline
+        pts = q.get("pts") or []
+        prev_val = q.get("prev")
+        if len(pts) >= 2:
+            sx, sy, sw, sh = x0 + 104, y0 + 17, 48, 29
+            all_vals = list(pts)
+            if isinstance(prev_val, (int, float)):
+                all_vals.append(float(prev_val))
+            mn, mx = min(all_vals), max(all_vals)
+            sp = max(1e-6, mx - mn)
+
+            if isinstance(prev_val, (int, float)):
+                ry = sy + sh - ((float(prev_val) - mn) / sp) * (sh - 6) - 3
+                for dx in range(0, sw, 7):
+                    chd.line((sx + dx, ry, min(sx + sw, sx + dx + 4), ry), fill=(255, 255, 255, 92), width=1)
+
+            coords = [
+                (
+                    sx + (i / (len(pts) - 1)) * sw,
+                    sy + sh - ((float(v) - mn) / sp) * (sh - 6) - 3,
+                )
+                for i, v in enumerate(pts)
+            ]
+            chd.line(coords, fill=line_col, width=3, joint="curve")
+
+        # Right column: current price (top) + yesterday price & % pill (bottom)
+        rx = x1 - 12
+        price_val = q.get("price")
+        prefix = "$" if q.get("currency") == "USD" and price_val is not None else ""
+        price_txt = _fit_ttf(td, f"{prefix}{_fmt_stock_price(price_val, q.get('market', 'us'))}", f_price, 154)
+        pw_txt = td.textlength(price_txt, font=f_price)
+        draw_txt((rx - pw_txt, y0 + 6), price_txt, f_price, fill=(255, 255, 255, 255))
+
+        pill_w, pill_h = 68, 21
+        px0, py0, px1, py1 = rx - pill_w, y0 + 34, rx, y0 + 55
+        cd.rounded_rectangle((px0, py0, px1, py1), radius=7, fill=pill_col)
+        pct_fit = _fit_ttf(td, pct_str, f_pct, pill_w - 6)
+        draw_centered_in_box(td, (px0, py0, px1, py1), pct_fit, f_pct, (255, 255, 255, 255))
+
+        prev_str = _fmt_stock_price(prev_val, q.get("market", "us"))
+        prev_txt = _fit_ttf(td, f"昨 {prev_str}", f_prev, 86)
+        prev_w = td.textlength(prev_txt, font=f_prev)
+        draw_txt((px0 - 6 - prev_w, y0 + 37), prev_txt, f_prev, fill=(213, 230, 255, 255), shadow_off=(1, 1))
+
+    canvas = Image.alpha_composite(canvas, card_layer)
+    canvas = Image.alpha_composite(canvas, chart_layer)
+    canvas = Image.alpha_composite(canvas, shadow_layer)
+    canvas = Image.alpha_composite(canvas, text_layer)
+
+    rgb = canvas.convert("RGB")
+    a = np.asarray(rgb, dtype=np.uint16)
+    v = ((a[..., 0] >> 3) << 11) | ((a[..., 1] >> 2) << 5) | (a[..., 2] >> 3)
+    return v.astype("<u2").tobytes()
+
+
+def render_stock_pages(quotes: list[dict]) -> list[bytes]:
+    q_list = list(quotes)[:MAX_STOCK_SYMBOLS]
+    if not q_list:
+        return [render_stock_page([], 0, 1)]
+    chunks = [q_list[i : i + STOCKS_PER_PAGE] for i in range(0, len(q_list), STOCKS_PER_PAGE)]
+    total = len(chunks)
+    return [render_stock_page(chunk, i, total) for i, chunk in enumerate(chunks)]
+
+
+def send_stock(link, rgb565: bytes) -> bool:
+    strip = 16
+    row_bytes = LCD_SIZE * 2
+    for y in range(0, LCD_SIZE, strip):
+        if _stop_event.is_set():
+            return False
+        h = min(strip, LCD_SIZE - y)
+        chunk = rgb565[y * row_bytes : (y + h) * row_bytes]
+        if not send_packet(link, 16, struct.pack("<HH", y, h) + chunk):
+            return False
+    return True
+
+
 async def handle_cmd(cmd: int, mgr):
     if cmd == CMD_VOLDN:
         send_media_key(VK_VOLUME_DOWN)
@@ -1429,8 +1851,9 @@ def probe_wifi(saved_ip: str | None = None):
 
 async def run_session(link, mgr):
     global _pending_wifi_creds, _pending_mode_sync, _pending_video_path
-    global _pending_weather_refresh, _pending_page_recalc, _manual_page, _pending_brightness
+    global _pending_weather_refresh, _pending_stock_refresh, _pending_page_recalc, _manual_page, _pending_brightness
     global _cached_weather_rgb565, _cached_weather_info, _cached_weather_city, _cached_weather_ts
+    global _cached_stock_pages, _cached_stock_quotes, _cached_stock_key, _cached_stock_ts
 
     last = None
     was_playing = None
@@ -1445,12 +1868,16 @@ async def run_session(link, mgr):
     cached_active = "@ACTIVE|0|AI Idle"
     last_sent_panel = None
     last_sent_page = None
+    stock_sub_idx = 0
+    last_sent_stock_sub = -1
+    next_stock_sub_at = 0.0
     scheduler = PageScheduler()
 
     with _state_lock:
         init_mode = _display_mode
         init_vid = _video_path
         init_city = _weather_city
+        init_stocks = list(_stock_symbols)
         init_brightness = _brightness
         _pending_page_recalc = False
         _pending_brightness = None
@@ -1470,6 +1897,18 @@ async def run_session(link, mgr):
     else:
         next_weather = 0.0
 
+    init_stocks_key = tuple(init_stocks)
+    if (
+        _cached_stock_pages
+        and _cached_stock_key == init_stocks_key
+        and (time.time() - _cached_stock_ts) < STOCK_EVERY
+    ):
+        await asyncio.to_thread(send_stock, link, _cached_stock_pages[0])
+        last_sent_stock_sub = 0
+        next_stock = _cached_stock_ts + STOCK_EVERY
+    else:
+        next_stock = 0.0
+
     def _refresh_status(page: str):
         if page == "music":
             if is_playing and cur_song_label:
@@ -1485,6 +1924,19 @@ async def run_session(link, mgr):
                 )
             else:
                 set_status(f"Connected ({link.label}) - Weather", connected=True)
+        elif page == "stock":
+            qs = _cached_stock_quotes
+            if qs:
+                q0 = qs[0]
+                p0 = _fmt_stock_price(q0.get("price"), q0.get("market", "us"))
+                pct0 = q0.get("pct")
+                pct_s = f" {pct0:+.2f}%" if pct0 is not None else ""
+                set_status(
+                    f"Connected ({link.label}) - {q0['sym']} {p0}{pct_s} ({len(qs)}檔)",
+                    connected=True,
+                )
+            else:
+                set_status(f"Connected ({link.label}) - Stocks", connected=True)
         else:
             set_status(f"Connected ({link.label}) - AI Usage", connected=True)
 
@@ -1508,6 +1960,12 @@ async def run_session(link, mgr):
                             pass
                 scheduler.apply_swipe(swiped, time.monotonic(), cur_sec)
                 last_sent_page = swiped
+                if swiped == "stock":
+                    stock_sub_idx = 0
+                    next_stock_sub_at = time.monotonic() + normalize_carousel_interval(cur_sec)
+                    if _cached_stock_pages and last_sent_stock_sub != 0:
+                        await asyncio.to_thread(send_stock, link, _cached_stock_pages[0])
+                        last_sent_stock_sub = 0
                 _refresh_status(swiped)
                 log.info("Touch swipe -> page '%s'", swiped)
             else:
@@ -1517,6 +1975,7 @@ async def run_session(link, mgr):
         new_vid = None
         sync_mode = False
         do_weather_refresh = False
+        do_stock_refresh = False
         do_page_recalc = False
         new_bright = None
         with _state_lock:
@@ -1532,6 +1991,9 @@ async def run_session(link, mgr):
             if _pending_weather_refresh:
                 do_weather_refresh = True
                 _pending_weather_refresh = False
+            if _pending_stock_refresh:
+                do_stock_refresh = True
+                _pending_stock_refresh = False
             if _pending_page_recalc:
                 do_page_recalc = True
                 _pending_page_recalc = False
@@ -1545,9 +2007,12 @@ async def run_session(link, mgr):
             cur_carousel_sec = _carousel_interval
             cur_carousel_pages = list(_carousel_pages)
             cur_city = _weather_city
+            cur_stocks = list(_stock_symbols)
 
         if _cached_weather_city != cur_city:
             do_weather_refresh = True
+        if _cached_stock_key != tuple(cur_stocks):
+            do_stock_refresh = True
 
         if new_bright is not None:
             send_packet(link, 15, bytes([brightness_to_u8(new_bright)]))
@@ -1589,6 +2054,22 @@ async def run_session(link, mgr):
             else:
                 next_weather = time.time() + 60.0
 
+        if do_stock_refresh or now >= next_stock:
+            quotes = await asyncio.to_thread(fetch_stocks, cur_stocks)
+            pages = await asyncio.to_thread(render_stock_pages, quotes)
+            _cached_stock_quotes = quotes
+            _cached_stock_pages = pages
+            _cached_stock_key = tuple(cur_stocks)
+            _cached_stock_ts = time.time()
+            next_stock = _cached_stock_ts + STOCK_EVERY
+            if stock_sub_idx >= len(pages):
+                stock_sub_idx = 0
+            await asyncio.to_thread(send_stock, link, pages[stock_sub_idx])
+            last_sent_stock_sub = stock_sub_idx
+            log.info("Stocks updated: %d symbols (%d pages)", len(quotes), len(pages))
+            if last_sent_page == "stock":
+                _refresh_status("stock")
+
         panel_dirty = False
         if now >= next_usage:
             next_usage = now + USAGE_EVERY
@@ -1600,7 +2081,7 @@ async def run_session(link, mgr):
                 next_active = 0.0
 
         if now >= next_active:
-            next_active = now + 10.0
+            next_active = now + 20.0
             cnt, info = await asyncio.to_thread(read_active_ai, cached_consuming)
             cached_active = f"@ACTIVE|{cnt}|{info}"
             panel_dirty = True
@@ -1642,8 +2123,31 @@ async def run_session(link, mgr):
                         except Exception:
                             send_packet(link, 3, b"")
 
+        mono_now = time.monotonic()
+        sub_step = normalize_carousel_interval(cur_carousel_sec)
+        if last_sent_page == "stock" and not do_page_recalc and len(_cached_stock_pages) > 1 and mono_now >= next_stock_sub_at:
+            multi_carousel = (
+                cur_switch_mode == "auto"
+                and cur_carousel_on
+                and len(compute_available_pages(cur_carousel_pages, is_playing)) > 1
+            )
+            if multi_carousel:
+                if stock_sub_idx + 1 < len(_cached_stock_pages):
+                    stock_sub_idx += 1
+                    await asyncio.to_thread(send_stock, link, _cached_stock_pages[stock_sub_idx])
+                    last_sent_stock_sub = stock_sub_idx
+                    next_stock_sub_at = mono_now + sub_step
+                    scheduler.next_switch = next_stock_sub_at
+                else:
+                    scheduler.next_switch = min(scheduler.next_switch, mono_now)
+            else:
+                stock_sub_idx = (stock_sub_idx + 1) % len(_cached_stock_pages)
+                await asyncio.to_thread(send_stock, link, _cached_stock_pages[stock_sub_idx])
+                last_sent_stock_sub = stock_sub_idx
+                next_stock_sub_at = mono_now + sub_step
+
         target_page = scheduler.step(
-            time.monotonic(),
+            mono_now,
             cur_switch_mode,
             cur_manual_page,
             cur_carousel_on,
@@ -1653,6 +2157,12 @@ async def run_session(link, mgr):
             force_recalc=do_page_recalc,
         )
         if target_page != last_sent_page:
+            if target_page == "stock":
+                stock_sub_idx = 0
+                next_stock_sub_at = mono_now + sub_step
+                if _cached_stock_pages and last_sent_stock_sub != 0:
+                    await asyncio.to_thread(send_stock, link, _cached_stock_pages[0])
+                    last_sent_stock_sub = 0
             send_packet(link, 13, bytes([PAGE_KEY_TO_ID[target_page]]))
             last_sent_page = target_page
             _refresh_status(target_page)
@@ -1716,6 +2226,7 @@ def open_settings_dialog():
         init_car_sec = _carousel_interval
         init_car_pages = list(_carousel_pages)
         init_city = _weather_city
+        init_stocks = list(_stock_symbols)
         init_bright = _brightness
 
     def _ui():
@@ -1726,50 +2237,53 @@ def open_settings_dialog():
             root.resizable(False, False)
             root.attributes("-topmost", True)
 
-            pad = {"padx": 12, "pady": 6}
+            pad = {"padx": 12, "pady": 5}
 
             # 1. Switch mode (Auto / Manual)
-            f_mode = tk.LabelFrame(root, text="切換模式", padx=10, pady=8)
+            f_mode = tk.LabelFrame(root, text="切換模式", padx=10, pady=7)
             f_mode.pack(fill="x", **pad)
             mode_var = tk.StringVar(value=init_mode)
             manual_var = tk.StringVar(value=init_manual)
 
             r_auto = tk.Radiobutton(f_mode, text="自動切換（Auto）", variable=mode_var, value="auto")
-            r_auto.grid(row=0, column=0, columnspan=3, sticky="w")
+            r_auto.grid(row=0, column=0, columnspan=2, sticky="w")
             r_man = tk.Radiobutton(f_mode, text="手動固定畫面（Manual）：", variable=mode_var, value="manual")
-            r_man.grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 2))
+            r_man.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 2))
 
             man_btns = [
                 tk.Radiobutton(f_mode, text="Spotify 音樂", variable=manual_var, value="music"),
                 tk.Radiobutton(f_mode, text="AI 額度", variable=manual_var, value="usage"),
                 tk.Radiobutton(f_mode, text="天氣狀況", variable=manual_var, value="weather"),
+                tk.Radiobutton(f_mode, text="股票 / 虛擬幣", variable=manual_var, value="stock"),
             ]
             for idx, b in enumerate(man_btns):
-                b.grid(row=2, column=idx, sticky="w", padx=(18 if idx == 0 else 6, 4))
+                b.grid(row=2 + idx // 2, column=idx % 2, sticky="w", padx=(18 if (idx % 2) == 0 else 10, 8))
 
             # 2. Carousel settings
-            f_car = tk.LabelFrame(root, text="自動輪播設定", padx=10, pady=8)
+            f_car = tk.LabelFrame(root, text="自動輪播設定", padx=10, pady=7)
             f_car.pack(fill="x", **pad)
             car_on_var = tk.BooleanVar(value=init_car_on)
             chk_car = tk.Checkbutton(
                 f_car, text="開啟輪播（依間隔輪流顯示已勾選的畫面）", variable=car_on_var
             )
-            chk_car.grid(row=0, column=0, columnspan=3, sticky="w")
+            chk_car.grid(row=0, column=0, columnspan=2, sticky="w")
 
-            tk.Label(f_car, text="輪播畫面：").grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 2))
+            tk.Label(f_car, text="輪播畫面：").grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 2))
             var_pg_music = tk.BooleanVar(value="music" in init_car_pages)
             var_pg_usage = tk.BooleanVar(value="usage" in init_car_pages)
             var_pg_weather = tk.BooleanVar(value="weather" in init_car_pages)
+            var_pg_stock = tk.BooleanVar(value="stock" in init_car_pages)
             car_chks = [
                 tk.Checkbutton(f_car, text="Spotify 音樂（播放時）", variable=var_pg_music),
                 tk.Checkbutton(f_car, text="AI 額度", variable=var_pg_usage),
                 tk.Checkbutton(f_car, text="天氣狀況", variable=var_pg_weather),
+                tk.Checkbutton(f_car, text="股票 / 虛擬幣", variable=var_pg_stock),
             ]
             for idx, c in enumerate(car_chks):
-                c.grid(row=2, column=idx, sticky="w", padx=(8 if idx == 0 else 4, 4))
+                c.grid(row=2 + idx // 2, column=idx % 2, sticky="w", padx=(10 if (idx % 2) == 0 else 8, 8))
 
             f_int = tk.Frame(f_car)
-            f_int.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 2))
+            f_int.grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 2))
             tk.Label(f_int, text="切換間隔（秒）：").pack(side="left")
             sec_var = tk.StringVar(value=str(init_car_sec))
             sp_sec = tk.Spinbox(f_int, from_=3, to=3600, textvariable=sec_var, width=6)
@@ -1785,8 +2299,49 @@ def open_settings_dialog():
                 pb.pack(side="left", padx=2)
                 preset_btns.append(pb)
 
-            # 3. Weather location
-            f_wx = tk.LabelFrame(root, text="目前地區天氣狀況", padx=10, pady=8)
+            # 3. Stock / Crypto watchlist
+            f_stk = tk.LabelFrame(root, text="自選股 / 虛擬幣（最多 20 檔，每頁 4 檔自動分頁）", padx=10, pady=7)
+            f_stk.pack(fill="x", **pad)
+            f_stk_hdr = tk.Frame(f_stk)
+            f_stk_hdr.pack(fill="x")
+            stock_info_var = tk.StringVar()
+            lbl_stk_info = tk.Label(f_stk_hdr, textvariable=stock_info_var, fg="#2563EB")
+            lbl_stk_info.pack(side="left")
+            btn_stk_apply = tk.Button(
+                f_stk_hdr,
+                text="套用並重抓行情",
+                command=lambda: on_save(refresh_stk=True),
+            )
+            btn_stk_apply.pack(side="right")
+
+            stock_txt = tk.Text(f_stk, height=2, width=42, wrap="word")
+            stock_txt.pack(fill="x", pady=(4, 2))
+            stock_txt.insert("1.0", ", ".join(init_stocks))
+            tk.Label(
+                f_stk,
+                text="台股代號如 2330、0050（或 ^TWII），美股如 NVDA，虛擬幣如 BTC、ETH（逗號或換行分隔）",
+                fg="#666666",
+            ).pack(anchor="w")
+
+            def update_stock_count(*_):
+                raw_syms = parse_stock_symbols(stock_txt.get("1.0", "end"), max_count=None)
+                n = len(raw_syms)
+                if n == 0:
+                    stock_info_var.set(f"目前為空（將使用預設 {len(DEFAULT_STOCK_SYMBOLS)} 檔）")
+                    lbl_stk_info.configure(fg="#666666")
+                elif n > MAX_STOCK_SYMBOLS:
+                    stock_info_var.set(f"已超過上限：{n} / {MAX_STOCK_SYMBOLS} 檔！請刪減至 {MAX_STOCK_SYMBOLS} 檔以內")
+                    lbl_stk_info.configure(fg="#C92434")
+                else:
+                    pages_n = (n + STOCKS_PER_PAGE - 1) // STOCKS_PER_PAGE
+                    stock_info_var.set(f"已設定 {n} / {MAX_STOCK_SYMBOLS} 檔（共 {pages_n} 頁）")
+                    lbl_stk_info.configure(fg="#2563EB")
+
+            stock_txt.bind("<KeyRelease>", update_stock_count)
+            update_stock_count()
+
+            # 4. Weather location
+            f_wx = tk.LabelFrame(root, text="目前地區天氣狀況", padx=10, pady=7)
             f_wx.pack(fill="x", **pad)
             tk.Label(f_wx, text="城市名稱（留空＝自動偵測目前地區）：").pack(anchor="w")
             f_city = tk.Frame(f_wx)
@@ -1795,8 +2350,8 @@ def open_settings_dialog():
             e_city = tk.Entry(f_city, textvariable=city_var, width=26)
             e_city.pack(side="left", fill="x", expand=True)
 
-            # 4. Screen brightness
-            f_br = tk.LabelFrame(root, text="螢幕亮度", padx=10, pady=8)
+            # 5. Screen brightness
+            f_br = tk.LabelFrame(root, text="螢幕亮度", padx=10, pady=7)
             f_br.pack(fill="x", **pad)
             bright_var = tk.IntVar(value=init_bright)
             bright_pct_var = tk.StringVar(value=f"{init_bright}%")
@@ -1856,10 +2411,10 @@ def open_settings_dialog():
                     _pending_brightness = init_bright
                 root.destroy()
 
-            def on_save(refresh_wx: bool = False):
+            def on_save(refresh_wx: bool = False, refresh_stk: bool = False):
                 global _switch_mode, _manual_page, _carousel_enabled
-                global _carousel_interval, _carousel_pages, _weather_city
-                global _brightness, _pending_page_recalc, _pending_weather_refresh, _pending_brightness
+                global _carousel_interval, _carousel_pages, _weather_city, _stock_symbols
+                global _brightness, _pending_page_recalc, _pending_weather_refresh, _pending_stock_refresh, _pending_brightness
 
                 try:
                     sec = int(sec_var.get().strip())
@@ -1877,14 +2432,27 @@ def open_settings_dialog():
                     pages.append("usage")
                 if var_pg_weather.get():
                     pages.append("weather")
+                if var_pg_stock.get():
+                    pages.append("stock")
                 if mode_var.get() == "auto" and car_on_var.get() and not pages:
                     messagebox.showwarning("未選擇畫面", "開啟輪播時請至少勾選一個畫面。", parent=root)
                     return
+
+                raw_syms = parse_stock_symbols(stock_txt.get("1.0", "end"), max_count=None)
+                if len(raw_syms) > MAX_STOCK_SYMBOLS:
+                    messagebox.showwarning(
+                        "超過上限",
+                        f"自選清單最多支援 {MAX_STOCK_SYMBOLS} 檔（目前已輸入 {len(raw_syms)} 檔），請刪減後再儲存。",
+                        parent=root,
+                    )
+                    return
+                new_stocks = raw_syms if raw_syms else list(DEFAULT_STOCK_SYMBOLS)
 
                 new_city = city_var.get().strip()
                 new_bright = normalize_brightness(bright_var.get())
                 with _state_lock:
                     city_changed = (new_city != _weather_city)
+                    stocks_changed = (new_stocks != _stock_symbols)
                     _switch_mode = mode_var.get()
                     _manual_page = manual_var.get()
                     _carousel_enabled = bool(car_on_var.get())
@@ -1892,11 +2460,14 @@ def open_settings_dialog():
                     if pages:
                         _carousel_pages = pages
                     _weather_city = new_city
+                    _stock_symbols = new_stocks
                     _brightness = new_bright
                     _pending_brightness = new_bright
                     _pending_page_recalc = True
                     if refresh_wx or city_changed:
                         _pending_weather_refresh = True
+                    if refresh_stk or stocks_changed:
+                        _pending_stock_refresh = True
                 persist_settings()
                 if _tray_icon is not None:
                     try:
@@ -1915,7 +2486,7 @@ def open_settings_dialog():
             f_btn = tk.Frame(root)
             f_btn.pack(fill="x", padx=12, pady=(4, 12))
             tk.Button(f_btn, text="取消", width=10, command=on_cancel).pack(side="right", padx=(6, 0))
-            tk.Button(f_btn, text="儲存並套用", width=14, command=lambda: on_save(False)).pack(side="right")
+            tk.Button(f_btn, text="儲存並套用", width=14, command=lambda: on_save(False, False)).pack(side="right")
 
             root.protocol("WM_DELETE_WINDOW", on_cancel)
             root.mainloop()
@@ -2004,7 +2575,7 @@ def open_video_picker():
 
 def run_tray(fixed_target: str | None):
     global _tray_icon, _display_mode, _video_path, _brightness
-    global _switch_mode, _manual_page, _carousel_enabled, _carousel_interval, _carousel_pages, _weather_city
+    global _switch_mode, _manual_page, _carousel_enabled, _carousel_interval, _carousel_pages, _weather_city, _stock_symbols
 
     cfg = load_config()
     _display_mode = cfg.get("display_mode", "cd")
@@ -2018,7 +2589,10 @@ def run_tray(fixed_target: str | None):
     _carousel_enabled = bool(cfg.get("carousel_enabled", True))
     _carousel_interval = normalize_carousel_interval(cfg.get("carousel_interval", 15))
     _carousel_pages = normalize_carousel_pages(cfg.get("carousel_pages"))
+    if "stock_symbols" not in cfg and _carousel_pages == ["music", "usage", "weather"]:
+        _carousel_pages.append("stock")
     _weather_city = str(cfg.get("weather_city", "")).strip()
+    _stock_symbols = normalize_stock_symbols(cfg.get("stock_symbols"))
     _brightness = normalize_brightness(cfg.get("brightness", 70))
 
     t = threading.Thread(target=lambda: asyncio.run(worker_main(fixed_target)), daemon=True)
@@ -2087,6 +2661,11 @@ def run_tray(fixed_target: str | None):
         with _state_lock:
             _pending_weather_refresh = True
 
+    def on_refresh_stocks(icon, item):
+        global _pending_stock_refresh
+        with _state_lock:
+            _pending_stock_refresh = True
+
     def on_open_log(icon, item):
         try:
             os.startfile(LOG_PATH)
@@ -2120,6 +2699,12 @@ def run_tray(fixed_target: str | None):
             "手動: 天氣狀況",
             lambda icon, item: set_switch_mode("manual", "weather"),
             checked=lambda item: _switch_mode == "manual" and _manual_page == "weather",
+            radio=True,
+        ),
+        pystray.MenuItem(
+            "手動: 股票 / 虛擬幣",
+            lambda icon, item: set_switch_mode("manual", "stock"),
+            checked=lambda item: _switch_mode == "manual" and _manual_page == "stock",
             radio=True,
         ),
     )
@@ -2185,6 +2770,7 @@ def run_tray(fixed_target: str | None):
         pystray.MenuItem("螢幕亮度", bright_menu),
         pystray.MenuItem("音樂背景", bg_menu),
         pystray.MenuItem("立即更新天氣", on_refresh_weather),
+        pystray.MenuItem("立即更新行情", on_refresh_stocks),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("設定 ESP32 Wi-Fi...", lambda icon, item: open_wifi_dialog()),
         pystray.MenuItem("開啟紀錄檔", on_open_log),

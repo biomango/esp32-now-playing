@@ -70,6 +70,7 @@
 #define PAGE_USAGE   0
 #define PAGE_MUSIC   1
 #define PAGE_WEATHER 2
+#define PAGE_STOCK   3
 
 #define CMD_PREV          0x11
 #define CMD_PLAY          0x12
@@ -79,6 +80,7 @@
 #define CMD_SWIPE_USAGE   0x16
 #define CMD_SWIPE_MUSIC   0x17
 #define CMD_SWIPE_WEATHER 0x18
+#define CMD_SWIPE_STOCK   0x19
 
 #define TCP_PORT 5678
 #define UDP_PORT 5679
@@ -119,10 +121,12 @@ static bool wifiConfigured = false;
 static bool wifiWasConnected = false;
 static uint32_t lastBeaconMs = 0;
 
-// artBuf (200x200 = 80 KB) y textAlpha (14 KB) en SRAM interna; weatherBuf en PSRAM
+// artBuf (200x200 = 80 KB) y textAlpha (14 KB) en SRAM interna; weatherBuf y stockBuf en PSRAM
 static uint16_t *artBuf = nullptr;
 static uint16_t *weatherBuf = nullptr;
 static bool hasWeather = false;
+static uint16_t *stockBuf = nullptr;
+static bool hasStock = false;
 static uint8_t textAlpha[(TEXT_W * TEXT_H) / 2];
 static bool hasTextImg = false;
 static uint16_t lineBuf[LCD_WIDTH];
@@ -357,10 +361,10 @@ static void drawBatteryBadge() {
   int batW = 26;                // cuerpo 24px + borne 2px
   int innerW = boltW + batW + 5 + (int)tw;
 
-  bool useShadow = (activePage == PAGE_MUSIC || activePage == PAGE_WEATHER);
+  bool useShadow = (activePage == PAGE_MUSIC || activePage == PAGE_WEATHER || activePage == PAGE_STOCK);
   uint16_t outlineCol, boltCol, fillCol, txtCol;
 
-  if (activePage == PAGE_MUSIC || activePage == PAGE_WEATHER) {
+  if (activePage == PAGE_MUSIC || activePage == PAGE_WEATHER || activePage == PAGE_STOCK) {
     outlineCol = RGB565_WHITE;
     boltCol = RGB565_WHITE;
     fillCol = batChg ? RGB565_WHITE : (batPct > 50 ? RGB565_WHITE : (batPct > 20 ? 0xFE60 : 0xFA8A));
@@ -648,6 +652,24 @@ static void weatherScreen() {
   submitFlush(gfx);
 }
 
+static void stockScreen() {
+  gfx = (gfx == gfx0) ? gfx1 : gfx0;
+  uint16_t *fb = gfx->getFramebuffer();
+  if (hasStock && stockBuf && fb) {
+    memcpy(fb, stockBuf, (size_t)LCD_WIDTH * LCD_HEIGHT * sizeof(uint16_t));
+  } else {
+    gfx->fillScreen(RGB565_BLACK);
+    gfx->setFont(u8g2_font_helvB18_tr);
+    gfx->setTextSize(1);
+    drawCentered("Stocks", 190, 0x7BEF, 300);
+    gfx->setFont(u8g2_font_helvB14_tr);
+    drawCentered("Loading...", 235, 0x9CF3, 300);
+  }
+  drawBatteryBadge();
+  drawControls(BTN_IDLE_Y, musicPlaying);
+  submitFlush(gfx);
+}
+
 static void renderActivePage() {
   if (activePage == PAGE_MUSIC) {
     waitFlush();
@@ -658,6 +680,8 @@ static void renderActivePage() {
     renderMusicFrame();
   } else if (activePage == PAGE_WEATHER) {
     weatherScreen();
+  } else if (activePage == PAGE_STOCK) {
+    stockScreen();
   } else {
     usageScreen();
   }
@@ -679,6 +703,8 @@ static void refreshBattery(bool force = false) {
     if (!force) {
       if (activePage == PAGE_WEATHER) {
         weatherScreen();
+      } else if (activePage == PAGE_STOCK) {
+        stockScreen();
       } else if (activePage == PAGE_USAGE) {
         usageScreen();
       } else if (!musicPlaying || (!hasArt && !(displayMode == 1 && vidBuf && vidLoadedFrames > 0))) {
@@ -792,17 +818,18 @@ static void initTouch() {
 }
 
 static uint8_t stepPage(uint8_t cur, int dir) {
-  static const uint8_t order[3] = {PAGE_MUSIC, PAGE_USAGE, PAGE_WEATHER};
+  static const uint8_t order[4] = {PAGE_MUSIC, PAGE_USAGE, PAGE_WEATHER, PAGE_STOCK};
   int idx = 0;
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < 4; i++) {
     if (order[i] == cur) { idx = i; break; }
   }
-  return order[(idx + dir + 3) % 3];
+  return order[(idx + dir + 4) % 4];
 }
 
 static uint8_t swipeCmdForPage(uint8_t pg) {
   if (pg == PAGE_MUSIC) return CMD_SWIPE_MUSIC;
   if (pg == PAGE_WEATHER) return CMD_SWIPE_WEATHER;
+  if (pg == PAGE_STOCK) return CMD_SWIPE_STOCK;
   return CMD_SWIPE_USAGE;
 }
 
@@ -873,6 +900,7 @@ static void pollTouch() {
           activeBtnUntil = now + 200;
           sendCtrlCmd(cmd);
           if (activePage == PAGE_WEATHER) weatherScreen();
+          else if (activePage == PAGE_STOCK) stockScreen();
           else if (activePage == PAGE_USAGE) usageScreen();
           else renderMusicFrame();
         }
@@ -982,7 +1010,7 @@ static void handleStream(Stream *link) {
   } else if (type == 13 && len == 1) {
     uint8_t pg;
     if (!readN(link, &pg, 1)) return;
-    if (pg > PAGE_WEATHER) pg = PAGE_USAGE;
+    if (pg > PAGE_STOCK) pg = PAGE_USAGE;
     pageExplicit = true;
     if (pg != activePage) {
       activePage = pg;
@@ -1015,6 +1043,23 @@ static void handleStream(Stream *link) {
     panel->setBrightness(curBrightness);
     brightSaveAt = millis() + 800;
     link->write(0x06);
+  } else if (type == 16 && len >= 4) {
+    uint8_t sh[4];
+    if (!readN(link, sh, 4)) return;
+    uint16_t sy = sh[0] | (sh[1] << 8);
+    uint16_t shh = sh[2] | (sh[3] << 8);
+    if (stockBuf && len == 4 + (uint32_t)LCD_WIDTH * shh * 2 && sy + shh <= LCD_HEIGHT) {
+      if (!readN(link, (uint8_t *)(stockBuf + (size_t)sy * LCD_WIDTH), (size_t)LCD_WIDTH * shh * 2)) return;
+      if (sy + shh >= LCD_HEIGHT) {
+        hasStock = true;
+        if (activePage == PAGE_STOCK) stockScreen();
+      }
+      link->write(0x06);
+    } else {
+      uint32_t rem = len - 4;
+      uint8_t d;
+      while (rem-- && readN(link, &d, 1)) {}
+    }
   } else if (type == 4 && len < 1024) {
     static char u[1025];
     if (!readN(link, (uint8_t *)u, len)) return;
@@ -1037,6 +1082,8 @@ static void handleStream(Stream *link) {
         renderMusicFrame();
       } else if (activePage == PAGE_WEATHER) {
         weatherScreen();
+      } else if (activePage == PAGE_STOCK) {
+        stockScreen();
       } else {
         usageScreen();
       }
@@ -1096,6 +1143,7 @@ void setup() {
   artBuf = (uint16_t *)heap_caps_malloc((size_t)ART * ART * sizeof(uint16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (!artBuf) artBuf = (uint16_t *)ps_malloc((size_t)ART * ART * sizeof(uint16_t));
   weatherBuf = (uint16_t *)ps_malloc((size_t)LCD_WIDTH * LCD_HEIGHT * sizeof(uint16_t));
+  stockBuf = (uint16_t *)ps_malloc((size_t)LCD_WIDTH * LCD_HEIGHT * sizeof(uint16_t));
   for (int i = 0; i < LCD_WIDTH; i++) {
     scaleMap[i] = (uint8_t)((i * ART) / LCD_WIDTH);
   }
@@ -1184,6 +1232,7 @@ void loop() {
   if (activeBtn && millis() >= activeBtnUntil) {
     activeBtn = 0;
     if (activePage == PAGE_WEATHER) weatherScreen();
+    else if (activePage == PAGE_STOCK) stockScreen();
     else if (activePage == PAGE_USAGE) usageScreen();
     else renderMusicFrame();
   }
