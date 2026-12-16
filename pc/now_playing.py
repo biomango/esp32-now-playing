@@ -1932,14 +1932,24 @@ def run_tray(fixed_target: str | None):
         ),
     )
 
+    def make_sec_action(s: int):
+        def _act(icon, item):
+            set_carousel_sec(s)
+        return _act
+
+    def make_sec_checked(s: int):
+        def _chk(item):
+            return _carousel_interval == s
+        return _chk
+
     carousel_menu = pystray.Menu(
         pystray.MenuItem("開啟輪播", on_toggle_carousel, checked=lambda item: _carousel_enabled),
         pystray.Menu.SEPARATOR,
         *[
             pystray.MenuItem(
                 f"每 {sec} 秒",
-                lambda icon, item, s=sec: set_carousel_sec(s),
-                checked=lambda item, s=sec: _carousel_interval == s,
+                make_sec_action(sec),
+                checked=make_sec_checked(sec),
                 radio=True,
             )
             for sec in (5, 10, 15, 30, 60)
