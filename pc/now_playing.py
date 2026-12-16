@@ -1110,11 +1110,11 @@ def render_weather_image(w: dict) -> bytes:
 
     date_str = str(w.get("date_str", ""))
     dw = draw.textlength(date_str, font=f_date)
-    draw.text(((LCD_SIZE - dw) / 2, 28), date_str, fill=(216, 234, 255, 230), font=f_date)
+    draw.text(((LCD_SIZE - dw) / 2, 38), date_str, fill=(216, 234, 255, 230), font=f_date)
 
     city = _fit_ttf(draw, str(w.get("city", "")), f_city, 280)
     cw = draw.textlength(city, font=f_city)
-    draw.text(((LCD_SIZE - cw) / 2, 52), city, fill=(255, 255, 255, 255), font=f_city)
+    draw.text(((LCD_SIZE - cw) / 2, 60), city, fill=(255, 255, 255, 255), font=f_city)
 
     icon_img = _draw_weather_icon(icon_kind, is_day, size=116)
     canvas.alpha_composite(icon_img, (68, 108))

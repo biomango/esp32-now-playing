@@ -83,6 +83,11 @@ Arduino_Canvas *gfx = gfx0;
 
 // No declarar XPowersPMU local en setup(): su destructor llama Wire.end() y apaga el I2C en loop().
 static XPowersPMU pmu;
+static bool pmuOk = false;
+static int batPct = -1;       // 0..100, o -1 si no hay bateria
+static bool batChg = false;
+static bool batUsb = false;
+static uint32_t lastBatPollMs = 0;
 
 // Tactil (identico a TamaPoke): CST820 (0x15) o CST9217 (0x5A)
 TouchDrvCST816  touchCst820;
@@ -317,6 +322,50 @@ static void drawCentered(const String &s, int y, uint16_t color, int maxW = 360)
   gfx->print(t);
 }
 
+static void drawBatteryBadge() {
+  if (!pmuOk) return;
+
+  String label = (batPct >= 0) ? (String(batPct) + "%") : (batUsb ? "USB" : "--");
+  gfx->setFont(u8g2_font_helvB12_tr);
+  gfx->setTextSize(1);
+  int16_t x1, y1; uint16_t tw, th;
+  gfx->getTextBounds(label.c_str(), 0, 0, &x1, &y1, &tw, &th);
+
+  int boltW = batChg ? 11 : 0;  // 8px rayo + 3px espacio
+  int batW = 26;                // cuerpo 24px + borne 2px
+  int innerW = boltW + batW + 5 + (int)tw;
+  int pillW = innerW + 18;
+  int pillX = CENTER - pillW / 2;
+
+  gfx->fillRoundRect(pillX, 10, pillW, 21, 10, 0x0841);
+  gfx->drawRoundRect(pillX, 10, pillW, 21, 10, 0x3186);
+
+  int cx = pillX + 9;
+  if (batChg) {
+    int bx = cx;
+    int by = 14;
+    gfx->fillTriangle(bx + 5, by, bx, by + 6, bx + 4, by + 6, 0xFFE0);
+    gfx->fillTriangle(bx + 3, by + 5, bx + 8, by + 5, bx + 2, by + 12, 0xFFE0);
+    cx += boltW;
+  }
+
+  uint16_t outlineCol = batChg ? 0x07E0 : 0xCE79;
+  gfx->drawRoundRect(cx, 15, 24, 12, 2, outlineCol);
+  gfx->fillRect(cx + 24, 18, 2, 6, outlineCol);
+
+  if (batPct > 0) {
+    int fillW = (20 * batPct) / 100;
+    if (fillW < 2) fillW = 2;
+    uint16_t fillCol = (batChg || batPct > 50) ? 0x07E0 : (batPct > 20 ? 0xFFE0 : 0xF800);
+    gfx->fillRect(cx + 2, 17, fillW, 8, fillCol);
+  }
+
+  uint16_t txtCol = batChg ? 0x87F0 : ((batPct >= 0 && batPct <= 20) ? 0xF800 : (batPct >= 0 ? RGB565_WHITE : 0xAD55));
+  gfx->setTextColor(txtCol);
+  gfx->setCursor(cx + batW + 5, 25);
+  gfx->print(label);
+}
+
 static void drawControls(int cy, bool isPlaying) {
   uint8_t hi = (millis() < activeBtnUntil) ? activeBtn : 0;
   uint16_t cPrev = (hi == 1) ? 0x07FF : RGB565_WHITE;
@@ -344,6 +393,7 @@ static void drawControls(int cy, bool isPlaying) {
 }
 
 static void drawTitleOverlay() {
+  drawBatteryBadge();
   if (!hasTextImg) {
     gfx->setFont(u8g2_font_wqy16_t_gb2312);
     gfx->setTextSize(1);
@@ -410,6 +460,7 @@ static void renderMusicFrame() {
 // Pantalla de cuota IA: Wi-Fi + AI activo + 4 barras + controles.
 static void usageDraw() {
   gfx->fillScreen(RGB565_BLACK);
+  drawBatteryBadge();
 
   // Estado de red arriba en pequeno
   gfx->setFont(u8g2_font_helvR12_tr);
@@ -417,11 +468,11 @@ static void usageDraw() {
   String netInfo = (WiFi.status() == WL_CONNECTED)
                    ? ("WiFi " + WiFi.localIP().toString())
                    : (wifiConfigured ? "WiFi..." : "USB");
-  drawCentered(netInfo, 38, 0x632C, 290);
+  drawCentered(netInfo, 49, 0x632C, 290);
 
   gfx->setFont(u8g2_font_helvB18_tr);
   gfx->setTextSize(1);
-  drawCentered("AI Usage", 68, 0x7BEF, 300);
+  drawCentered("AI Usage", 74, 0x7BEF, 300);
 
   // Parsear primera linea opcional "@ACTIVE|count|texto"
   int activeCount = 0;
@@ -450,9 +501,9 @@ static void usageDraw() {
   int totalW = 18 + (int)sw;
   int startX = (LCD_WIDTH - totalW) / 2;
   if (startX < 64) startX = 64;
-  gfx->fillCircle(startX + 5, 93, 5, dotCol);
+  gfx->fillCircle(startX + 5, 95, 5, dotCol);
   gfx->setTextColor(txtCol);
-  gfx->setCursor(startX + 16, 99);
+  gfx->setCursor(startX + 16, 101);
   gfx->print(statusStr);
 
   if (pos >= (int)usageTxt.length()) {
@@ -525,6 +576,7 @@ static void weatherScreen() {
     gfx->setFont(u8g2_font_helvB14_tr);
     drawCentered("Loading...", 235, 0x9CF3, 300);
   }
+  drawBatteryBadge();
   drawControls(BTN_IDLE_Y, musicPlaying);
   submitFlush(gfx);
 }
@@ -541,6 +593,31 @@ static void renderActivePage() {
     weatherScreen();
   } else {
     usageScreen();
+  }
+}
+
+static void refreshBattery(bool force = false) {
+  if (!pmuOk) return;
+  uint32_t now = millis();
+  if (!force && (now - lastBatPollMs < 3000)) return;
+  lastBatPollMs = now;
+
+  int newPct = pmu.isBatteryConnect() ? constrain(pmu.getBatteryPercent(), 0, 100) : -1;
+  bool newChg = pmu.isCharging();
+  bool newUsb = pmu.isVbusIn();
+  if (newPct != batPct || newChg != batChg || newUsb != batUsb) {
+    batPct = newPct;
+    batChg = newChg;
+    batUsb = newUsb;
+    if (!force) {
+      if (activePage == PAGE_WEATHER) {
+        weatherScreen();
+      } else if (activePage == PAGE_USAGE) {
+        usageScreen();
+      } else if (!musicPlaying || (!hasArt && !(displayMode == 1 && vidBuf && vidLoadedFrames > 0))) {
+        renderMusicFrame();
+      }
+    }
   }
 }
 
@@ -927,9 +1004,13 @@ void setup() {
   Wire.setClock(100000);
   Wire.setTimeOut(50);
   if (pmu.begin(Wire, AXP2101_SLAVE_ADDRESS, IIC_SDA, IIC_SCL)) {
+    pmuOk = true;
     pmu.setVbusCurrentLimit(XPOWERS_AXP2101_VBUS_CUR_LIM_900MA);
     pmu.setChargeTargetVoltage(XPOWERS_AXP2101_CHG_VOL_4V2);
     pmu.setChargerConstantCurr(XPOWERS_AXP2101_CHG_CUR_500MA);
+    pmu.enableBattDetection();
+    pmu.enableBattVoltageMeasure();
+    pmu.enableVbusVoltageMeasure();
     pmu.setBLDO1Voltage(3300);
     pmu.enableBLDO1();
     delay(50);
@@ -944,6 +1025,7 @@ void setup() {
   gfx1->setUTF8Print(true);
   panel->setBrightness(180);
   initTouch();
+  refreshBattery(true);
   initWifiFromNvs();
   bootPattern();
   usageScreen();
@@ -963,6 +1045,7 @@ void loop() {
   }
 
   pollTouch();
+  refreshBattery(false);
 
   if (activeBtn && millis() >= activeBtnUntil) {
     activeBtn = 0;
