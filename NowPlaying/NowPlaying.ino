@@ -350,37 +350,10 @@ static void drawBatteryBadge() {
   int batW = 26;                // cuerpo 24px + borne 2px
   int innerW = boltW + batW + 5 + (int)tw;
 
-  bool lightBg = false;
-  bool useShadow = false;
+  bool useShadow = (activePage == PAGE_MUSIC);
   uint16_t outlineCol, boltCol, fillCol, txtCol;
 
-  if (activePage == PAGE_MUSIC) {
-    uint16_t *fb = gfx->getFramebuffer();
-    uint32_t lumSum = 0;
-    if (fb) {
-      for (int sx = 198; sx <= 268; sx += 10) {
-        uint16_t px = fb[20 * LCD_WIDTH + sx];
-        uint32_t r8 = ((px >> 11) & 31) * 255 / 31;
-        uint32_t g8 = ((px >> 5) & 63) * 255 / 63;
-        uint32_t b8 = (px & 31) * 255 / 31;
-        lumSum += (r8 * 77 + g8 * 150 + b8 * 29) >> 8;
-      }
-    }
-    uint32_t lum = lumSum / 8;
-    lightBg = (lum > 155);
-    useShadow = !lightBg;
-    if (lightBg) {
-      outlineCol = batChg ? 0x04A0 : 0x2945;
-      boltCol = 0xCC00;
-      fillCol = (batChg || batPct > 50) ? 0x04E0 : (batPct > 20 ? 0xCC00 : 0xC800);
-      txtCol = batChg ? 0x04A0 : ((batPct >= 0 && batPct <= 20) ? 0xC800 : 0x2104);
-    } else {
-      outlineCol = batChg ? 0x57F4 : 0xEF7D;
-      boltCol = 0xFFE0;
-      fillCol = (batChg || batPct > 50) ? 0x27EC : (batPct > 20 ? 0xFFE0 : 0xF986);
-      txtCol = batChg ? 0x87F0 : ((batPct >= 0 && batPct <= 20) ? 0xF986 : RGB565_WHITE);
-    }
-  } else if (activePage == PAGE_WEATHER) {
+  if (activePage == PAGE_MUSIC || activePage == PAGE_WEATHER) {
     outlineCol = 0xDF1F;
     boltCol = 0xFFE0;
     fillCol = batChg ? 0x9FF3 : (batPct > 50 ? RGB565_WHITE : (batPct > 20 ? 0xFE60 : 0xFA8A));
