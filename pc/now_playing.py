@@ -1602,14 +1602,16 @@ def _fmt_stock_price(val: float | None, market: str) -> str:
 def render_stock_page(items: list[dict], page_idx: int, total_pages: int) -> bytes:
     canvas = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 255))
     badge_layer = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 0))
+    chart_layer = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 0))
     text_layer = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 0))
 
     bd = ImageDraw.Draw(badge_layer)
+    chd = ImageDraw.Draw(chart_layer)
     td = ImageDraw.Draw(text_layer)
 
     f_hdr = _load_font(21, bold=True)
     f_sym = _load_font(28, bold=True)
-    f_mkt = _load_font(13, bold=True)
+    f_mkt = _load_font(12, bold=True)
     f_name = _load_font(19, bold=True)
     f_price = _load_font(30, bold=True)
     f_prev = _load_font(19, bold=True)
@@ -1656,35 +1658,62 @@ def render_stock_page(items: list[dict], page_idx: int, total_pages: int) -> byt
         if idx > 0:
             bd.line((74, y0 - 4, 392, y0 - 4), fill=(48, 54, 66, 255), width=1)
 
-        # Top row: huge symbol + market tag (left) and huge current price (right)
+        # Top row: huge symbol + conditional market tag (left), mini sparkline (center), huge price (right)
         sym_txt = _fit_ttf(td, str(q.get("sym", "")), f_sym, 112)
         sym_w = draw_y_top(x0, y0 + 1, sym_txt, f_sym, (255, 255, 255, 255), align="left")
         tag_lbl, tag_col = mkt_meta.get(q.get("market", "us"), ("美", (15, 118, 110, 255)))
-        tag_x = x0 + sym_w + 6
-        if tag_x + 20 <= 208:
-            bd.rounded_rectangle((tag_x, y0 + 5, tag_x + 20, y0 + 25), radius=4, fill=tag_col)
-            draw_centered_in_box((tag_x, y0 + 5, tag_x + 20, y0 + 25), tag_lbl, f_mkt, (255, 255, 255, 255))
+        tag_x = x0 + sym_w + 5
+        if tag_x + 18 <= 201:
+            bd.rounded_rectangle((tag_x, y0 + 6, tag_x + 18, y0 + 24), radius=4, fill=tag_col)
+            draw_centered_in_box((tag_x, y0 + 6, tag_x + 18, y0 + 24), tag_lbl, f_mkt, (255, 255, 255, 255))
+
+        pct = q.get("pct")
+        if pct is None:
+            line_col = (148, 163, 184, 255)
+            pill_col = (75, 85, 99, 255)
+            pct_str = "--"
+        elif pct >= 0:
+            line_col = (255, 82, 82, 255)
+            pill_col = (209, 38, 56, 255)
+            pct_str = f"+{pct:.2f}%"
+        else:
+            line_col = (38, 232, 126, 255)
+            pill_col = (17, 139, 73, 255)
+            pct_str = f"{pct:.2f}%"
+
+        pts = q.get("pts") or []
+        prev_val = q.get("prev")
+        if len(pts) >= 2:
+            sx, sy, sw, sh = 206, y0 + 4, 44, 24
+            all_vals = list(pts)
+            if isinstance(prev_val, (int, float)):
+                all_vals.append(float(prev_val))
+            mn, mx = min(all_vals), max(all_vals)
+            sp = max(1e-6, mx - mn)
+
+            if isinstance(prev_val, (int, float)):
+                ry = sy + sh - ((float(prev_val) - mn) / sp) * (sh - 6) - 3
+                for dx in range(0, sw, 6):
+                    chd.line((sx + dx, ry, min(sx + sw, sx + dx + 3), ry), fill=(255, 255, 255, 97), width=1)
+
+            coords = [
+                (
+                    sx + (i / (len(pts) - 1)) * sw,
+                    sy + sh - ((float(v) - mn) / sp) * (sh - 6) - 3,
+                )
+                for i, v in enumerate(pts)
+            ]
+            chd.line(coords, fill=line_col, width=3, joint="curve")
 
         price_val = q.get("price")
         prefix = "$" if q.get("currency") == "USD" and price_val is not None else ""
-        price_txt = _fit_ttf(td, f"{prefix}{_fmt_stock_price(price_val, q.get('market', 'us'))}", f_price, 174)
+        price_txt = _fit_ttf(td, f"{prefix}{_fmt_stock_price(price_val, q.get('market', 'us'))}", f_price, 140)
         draw_y_top(x1, y0, price_txt, f_price, (255, 255, 255, 255), align="right")
 
         # Bottom row: Chinese/short name (left), yesterday close + red/green % pill (right)
         by_top, by_bot = y0 + 36, y0 + 63
-        name_txt = _fit_ttf(td, str(q.get("name", "")), f_name, 96)
+        name_txt = _fit_ttf(td, str(q.get("name", "")), f_name, 104)
         draw_y_mid(x0, by_top, by_bot, name_txt, f_name, (210, 228, 255, 255), align="left")
-
-        pct = q.get("pct")
-        if pct is None:
-            pill_col = (75, 85, 99, 255)
-            pct_str = "--"
-        elif pct >= 0:
-            pill_col = (209, 38, 56, 255)
-            pct_str = f"+{pct:.2f}%"
-        else:
-            pill_col = (17, 139, 73, 255)
-            pct_str = f"{pct:.2f}%"
 
         pill_w = 90
         px0, px1 = x1 - pill_w, x1
@@ -1692,12 +1721,12 @@ def render_stock_page(items: list[dict], page_idx: int, total_pages: int) -> byt
         pct_fit = _fit_ttf(td, pct_str, f_pct, pill_w - 8)
         draw_centered_in_box((px0, by_top, px1, by_bot), pct_fit, f_pct, (255, 255, 255, 255))
 
-        prev_val = q.get("prev")
         prev_str = _fmt_stock_price(prev_val, q.get("market", "us"))
         prev_txt = _fit_ttf(td, f"昨 {prev_str}", f_prev, 126)
         draw_y_mid(px0 - 7, by_top, by_bot, prev_txt, f_prev, (226, 238, 255, 255), align="right")
 
     canvas = Image.alpha_composite(canvas, badge_layer)
+    canvas = Image.alpha_composite(canvas, chart_layer)
     canvas = Image.alpha_composite(canvas, text_layer)
 
     rgb = canvas.convert("RGB")
