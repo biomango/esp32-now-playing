@@ -65,7 +65,29 @@ ALL_PAGE_KEYS = ["music", "usage", "weather"]
 CMD_PREV = 0x11
 CMD_PLAY = 0x12
 CMD_NEXT = 0x13
+CMD_VOLDN = 0x14
+CMD_VOLUP = 0x15
+CMD_SWIPE_USAGE = 0x16
+CMD_SWIPE_MUSIC = 0x17
+CMD_SWIPE_WEATHER = 0x18
+SWIPE_CMD_TO_PAGE = {
+    CMD_SWIPE_USAGE: "usage",
+    CMD_SWIPE_MUSIC: "music",
+    CMD_SWIPE_WEATHER: "weather",
+}
+ALL_TOUCH_CMDS = (
+    CMD_PREV,
+    CMD_PLAY,
+    CMD_NEXT,
+    CMD_VOLDN,
+    CMD_VOLUP,
+    CMD_SWIPE_USAGE,
+    CMD_SWIPE_MUSIC,
+    CMD_SWIPE_WEATHER,
+)
 
+VK_VOLUME_DOWN = 0xAE
+VK_VOLUME_UP = 0xAF
 VK_MEDIA_NEXT_TRACK = 0xB0
 VK_MEDIA_PREV_TRACK = 0xB1
 VK_MEDIA_PLAY_PAUSE = 0xB3
@@ -94,6 +116,7 @@ _pending_mode_sync = False
 _pending_video_path: str | None = None
 _pending_weather_refresh = False
 _pending_page_recalc = False
+_pending_brightness: int | None = None
 _settings_win_open = False
 _state_lock = threading.Lock()
 _display_mode = "cd"  # "cd" or "video"
@@ -104,6 +127,7 @@ _carousel_enabled = True
 _carousel_interval = 15  # seconds (3..3600)
 _carousel_pages = ["music", "usage", "weather"]
 _weather_city = ""  # "" = auto-detect current region
+_brightness = 70  # percent (5..100)
 
 _cached_weather_rgb565: bytes | None = None
 _cached_weather_info: dict | None = None
@@ -143,6 +167,19 @@ def normalize_carousel_pages(pages) -> list[str]:
     return cleaned if cleaned else list(ALL_PAGE_KEYS)
 
 
+def normalize_brightness(val, default: int = 70) -> int:
+    try:
+        pct = int(val)
+    except Exception:
+        pct = default
+    return max(5, min(100, pct))
+
+
+def brightness_to_u8(pct: int) -> int:
+    p = normalize_brightness(pct)
+    return max(12, min(255, round(p * 255 / 100)))
+
+
 def persist_settings():
     with _state_lock:
         snap = {
@@ -154,6 +191,7 @@ def persist_settings():
             "carousel_interval": _carousel_interval,
             "carousel_pages": list(_carousel_pages),
             "weather_city": _weather_city,
+            "brightness": _brightness,
         }
     cfg = load_config()
     cfg.update(snap)
@@ -170,11 +208,23 @@ class PageScheduler:
         self.cur_page: str | None = None
         self.prev_playing: bool = False
         self.next_switch: float = 0.0
+        self.swipe_hold: bool = False
+        self.swipe_hold_until: float = 0.0
 
     def reset(self):
         self.cur_page = None
         self.prev_playing = False
         self.next_switch = 0.0
+        self.swipe_hold = False
+        self.swipe_hold_until = 0.0
+
+    def apply_swipe(self, page: str, now: float, carousel_interval: int) -> str:
+        interval = normalize_carousel_interval(carousel_interval)
+        self.cur_page = page if page in PAGE_KEY_TO_ID else "usage"
+        self.next_switch = now + interval
+        self.swipe_hold = True
+        self.swipe_hold_until = now + interval
+        return self.cur_page
 
     def step(
         self,
@@ -189,30 +239,49 @@ class PageScheduler:
     ) -> str:
         interval = normalize_carousel_interval(carousel_interval)
         if switch_mode == "manual":
+            self.swipe_hold = False
+            self.swipe_hold_until = 0.0
             target = manual_page if manual_page in PAGE_KEY_TO_ID else "usage"
             self.cur_page = target
             self.prev_playing = is_playing
             return target
 
         if not carousel_enabled:
+            if force_recalc or is_playing != self.prev_playing:
+                self.swipe_hold = False
+            if self.swipe_hold and self.cur_page in PAGE_KEY_TO_ID:
+                self.prev_playing = is_playing
+                return self.cur_page
             target = "music" if is_playing else "usage"
             self.cur_page = target
             self.prev_playing = is_playing
             return target
 
+        self.swipe_hold = False
         avail = compute_available_pages(carousel_pages, is_playing)
         if is_playing and not self.prev_playing and "music" in avail:
             self.cur_page = "music"
             self.next_switch = now + interval
+            self.swipe_hold_until = 0.0
+        elif (
+            self.swipe_hold_until > 0.0
+            and now < self.swipe_hold_until
+            and not force_recalc
+            and self.cur_page in PAGE_KEY_TO_ID
+        ):
+            pass
         elif self.cur_page not in avail:
             self.cur_page = avail[0]
             self.next_switch = now + interval
+            self.swipe_hold_until = 0.0
         elif len(avail) > 1 and now >= self.next_switch:
             idx = (avail.index(self.cur_page) + 1) % len(avail)
             self.cur_page = avail[idx]
             self.next_switch = now + interval
+            self.swipe_hold_until = 0.0
         elif force_recalc or self.next_switch > now + interval:
             self.next_switch = now + interval
+            self.swipe_hold_until = 0.0
 
         self.prev_playing = is_playing
         return self.cur_page
@@ -1173,6 +1242,15 @@ def send_weather(link, rgb565: bytes) -> bool:
 
 
 async def handle_cmd(cmd: int, mgr):
+    if cmd == CMD_VOLDN:
+        send_media_key(VK_VOLUME_DOWN)
+        log.info("Touch cmd 0x14 (Vol-)")
+        return
+    if cmd == CMD_VOLUP:
+        send_media_key(VK_VOLUME_UP)
+        log.info("Touch cmd 0x15 (Vol+)")
+        return
+
     s = get_spotify_session(mgr)
     ok = False
     try:
@@ -1195,7 +1273,7 @@ async def handle_cmd(cmd: int, mgr):
 def drain_touch_cmds(link):
     data = link.read_nonblocking()
     for v in data:
-        if v in (CMD_PREV, CMD_PLAY, CMD_NEXT):
+        if v in ALL_TOUCH_CMDS:
             _pending_cmds.append(v)
 
 
@@ -1211,7 +1289,7 @@ def send_packet(link, kind: int, payload: bytes) -> bool:
         v = b[0]
         if v == 0x06:
             return True
-        if v in (CMD_PREV, CMD_PLAY, CMD_NEXT):
+        if v in ALL_TOUCH_CMDS:
             _pending_cmds.append(v)
     return False
 
@@ -1326,7 +1404,7 @@ def probe_wifi(saved_ip: str | None = None):
 
 async def run_session(link, mgr):
     global _pending_wifi_creds, _pending_mode_sync, _pending_video_path
-    global _pending_weather_refresh, _pending_page_recalc
+    global _pending_weather_refresh, _pending_page_recalc, _manual_page, _pending_brightness
     global _cached_weather_rgb565, _cached_weather_info, _cached_weather_city, _cached_weather_ts
 
     last = None
@@ -1348,11 +1426,14 @@ async def run_session(link, mgr):
         init_mode = _display_mode
         init_vid = _video_path
         init_city = _weather_city
+        init_brightness = _brightness
         _pending_page_recalc = False
+        _pending_brightness = None
 
     if init_mode == "video" and init_vid and os.path.isfile(init_vid):
         await asyncio.to_thread(send_video, link, init_vid)
     send_packet(link, 12, bytes([1 if init_mode == "video" else 0]))
+    send_packet(link, 15, bytes([brightness_to_u8(init_brightness)]))
 
     if (
         _cached_weather_rgb565 is not None
@@ -1386,13 +1467,33 @@ async def run_session(link, mgr):
         drain_touch_cmds(link)
         while _pending_cmds:
             cmd = _pending_cmds.pop(0)
-            await handle_cmd(cmd, mgr)
+            if cmd in SWIPE_CMD_TO_PAGE:
+                swiped = SWIPE_CMD_TO_PAGE[cmd]
+                with _state_lock:
+                    cur_sm = _switch_mode
+                    cur_sec = _carousel_interval
+                    if cur_sm == "manual":
+                        _manual_page = swiped
+                if cur_sm == "manual":
+                    persist_settings()
+                    if _tray_icon is not None:
+                        try:
+                            _tray_icon.update_menu()
+                        except Exception:
+                            pass
+                scheduler.apply_swipe(swiped, time.monotonic(), cur_sec)
+                last_sent_page = swiped
+                _refresh_status(swiped)
+                log.info("Touch swipe -> page '%s'", swiped)
+            else:
+                await handle_cmd(cmd, mgr)
 
         creds = None
         new_vid = None
         sync_mode = False
         do_weather_refresh = False
         do_page_recalc = False
+        new_bright = None
         with _state_lock:
             if _pending_wifi_creds is not None:
                 creds = _pending_wifi_creds
@@ -1409,6 +1510,9 @@ async def run_session(link, mgr):
             if _pending_page_recalc:
                 do_page_recalc = True
                 _pending_page_recalc = False
+            if _pending_brightness is not None:
+                new_bright = _pending_brightness
+                _pending_brightness = None
             cur_mode = _display_mode
             cur_switch_mode = _switch_mode
             cur_manual_page = _manual_page
@@ -1419,6 +1523,9 @@ async def run_session(link, mgr):
 
         if _cached_weather_city != cur_city:
             do_weather_refresh = True
+
+        if new_bright is not None:
+            send_packet(link, 15, bytes([brightness_to_u8(new_bright)]))
 
         if creds is not None:
             ssid, pw = creds
@@ -1584,6 +1691,7 @@ def open_settings_dialog():
         init_car_sec = _carousel_interval
         init_car_pages = list(_carousel_pages)
         init_city = _weather_city
+        init_bright = _brightness
 
     def _ui():
         global _settings_win_open
@@ -1662,6 +1770,44 @@ def open_settings_dialog():
             e_city = tk.Entry(f_city, textvariable=city_var, width=26)
             e_city.pack(side="left", fill="x", expand=True)
 
+            # 4. Screen brightness
+            f_br = tk.LabelFrame(root, text="螢幕亮度", padx=10, pady=8)
+            f_br.pack(fill="x", **pad)
+            bright_var = tk.IntVar(value=init_bright)
+            bright_pct_var = tk.StringVar(value=f"{init_bright}%")
+
+            def apply_bright_preview(val):
+                global _pending_brightness
+                p = normalize_brightness(int(float(val)))
+                bright_pct_var.set(f"{p}%")
+                with _state_lock:
+                    _pending_brightness = p
+
+            def set_bright_preset(p: int):
+                bright_var.set(p)
+                apply_bright_preview(p)
+
+            f_br_row = tk.Frame(f_br)
+            f_br_row.pack(fill="x")
+            tk.Scale(
+                f_br_row,
+                from_=5,
+                to=100,
+                orient="horizontal",
+                showvalue=False,
+                length=190,
+                variable=bright_var,
+                command=apply_bright_preview,
+            ).pack(side="left")
+            tk.Label(f_br_row, textvariable=bright_pct_var, width=5).pack(side="left", padx=(6, 4))
+            for bp in (20, 50, 75, 100):
+                tk.Button(
+                    f_br_row,
+                    text=f"{bp}%",
+                    width=4,
+                    command=lambda v=bp: set_bright_preset(v),
+                ).pack(side="left", padx=2)
+
             def sync_states(*_):
                 is_manual = (mode_var.get() == "manual")
                 for b in man_btns:
@@ -1679,10 +1825,16 @@ def open_settings_dialog():
             car_on_var.trace_add("write", sync_states)
             sync_states()
 
+            def on_cancel():
+                global _pending_brightness
+                with _state_lock:
+                    _pending_brightness = init_bright
+                root.destroy()
+
             def on_save(refresh_wx: bool = False):
                 global _switch_mode, _manual_page, _carousel_enabled
                 global _carousel_interval, _carousel_pages, _weather_city
-                global _pending_page_recalc, _pending_weather_refresh
+                global _brightness, _pending_page_recalc, _pending_weather_refresh, _pending_brightness
 
                 try:
                     sec = int(sec_var.get().strip())
@@ -1705,6 +1857,7 @@ def open_settings_dialog():
                     return
 
                 new_city = city_var.get().strip()
+                new_bright = normalize_brightness(bright_var.get())
                 with _state_lock:
                     city_changed = (new_city != _weather_city)
                     _switch_mode = mode_var.get()
@@ -1714,6 +1867,8 @@ def open_settings_dialog():
                     if pages:
                         _carousel_pages = pages
                     _weather_city = new_city
+                    _brightness = new_bright
+                    _pending_brightness = new_bright
                     _pending_page_recalc = True
                     if refresh_wx or city_changed:
                         _pending_weather_refresh = True
@@ -1734,9 +1889,10 @@ def open_settings_dialog():
 
             f_btn = tk.Frame(root)
             f_btn.pack(fill="x", padx=12, pady=(4, 12))
-            tk.Button(f_btn, text="取消", width=10, command=root.destroy).pack(side="right", padx=(6, 0))
+            tk.Button(f_btn, text="取消", width=10, command=on_cancel).pack(side="right", padx=(6, 0))
             tk.Button(f_btn, text="儲存並套用", width=14, command=lambda: on_save(False)).pack(side="right")
 
+            root.protocol("WM_DELETE_WINDOW", on_cancel)
             root.mainloop()
         finally:
             with _state_lock:
@@ -1822,7 +1978,7 @@ def open_video_picker():
 
 
 def run_tray(fixed_target: str | None):
-    global _tray_icon, _display_mode, _video_path
+    global _tray_icon, _display_mode, _video_path, _brightness
     global _switch_mode, _manual_page, _carousel_enabled, _carousel_interval, _carousel_pages, _weather_city
 
     cfg = load_config()
@@ -1838,6 +1994,7 @@ def run_tray(fixed_target: str | None):
     _carousel_interval = normalize_carousel_interval(cfg.get("carousel_interval", 15))
     _carousel_pages = normalize_carousel_pages(cfg.get("carousel_pages"))
     _weather_city = str(cfg.get("weather_city", "")).strip()
+    _brightness = normalize_brightness(cfg.get("brightness", 70))
 
     t = threading.Thread(target=lambda: asyncio.run(worker_main(fixed_target)), daemon=True)
     t.start()
@@ -1866,6 +2023,16 @@ def run_tray(fixed_target: str | None):
         with _state_lock:
             _carousel_interval = sec
             _pending_page_recalc = True
+        persist_settings()
+        if _tray_icon is not None:
+            _tray_icon.update_menu()
+
+    def set_brightness_pct(pct: int):
+        global _brightness, _pending_brightness
+        p = normalize_brightness(pct)
+        with _state_lock:
+            _brightness = p
+            _pending_brightness = p
         persist_settings()
         if _tray_icon is not None:
             _tray_icon.update_menu()
@@ -1956,6 +2123,28 @@ def run_tray(fixed_target: str | None):
         ],
     )
 
+    def make_bright_action(p: int):
+        def _act(icon, item):
+            set_brightness_pct(p)
+        return _act
+
+    def make_bright_checked(p: int):
+        def _chk(item):
+            return _brightness == p
+        return _chk
+
+    bright_menu = pystray.Menu(
+        *[
+            pystray.MenuItem(
+                f"{pct}%",
+                make_bright_action(pct),
+                checked=make_bright_checked(pct),
+                radio=True,
+            )
+            for pct in (10, 25, 50, 70, 85, 100)
+        ],
+    )
+
     bg_menu = pystray.Menu(
         pystray.MenuItem("旋轉 CD 封面", on_mode_cd, checked=lambda item: _display_mode == "cd", radio=True),
         pystray.MenuItem("循環小影片 / GIF", on_mode_video, checked=lambda item: _display_mode == "video", radio=True),
@@ -1968,6 +2157,7 @@ def run_tray(fixed_target: str | None):
         pystray.MenuItem("顯示與輪播設定...", lambda icon, item: open_settings_dialog(), default=True),
         pystray.MenuItem("切換模式", switch_menu),
         pystray.MenuItem("輪播設定", carousel_menu),
+        pystray.MenuItem("螢幕亮度", bright_menu),
         pystray.MenuItem("音樂背景", bg_menu),
         pystray.MenuItem("立即更新天氣", on_refresh_weather),
         pystray.Menu.SEPARATOR,

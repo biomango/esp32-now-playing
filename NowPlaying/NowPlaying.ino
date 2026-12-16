@@ -20,12 +20,18 @@
 //   tipo 10/11/12: carga de video en bucle (PSRAM) y modo CD/video
 //   tipo 13: cambiar pantalla activa, 1 byte: 0 = AI Usage, 1 = Music, 2 = Weather
 //   tipo 14: franja de pantalla clima: uint16 y, uint16 h, LCD_WIDTH * h * 2 bytes RGB565 LE
+//   tipo 15: brillo de pantalla, 1 byte (12..255, se guarda en NVS)
 //
 // Protocolo ESP32 -> PC (1 byte):
 //   0x06: ACK
 //   0x11: Anterior (Previous)
 //   0x12: Reproducir / Pausar (Play/Pause)
 //   0x13: Siguiente (Next)
+//   0x14: Bajar volumen (Vol-)
+//   0x15: Subir volumen (Vol+)
+//   0x16: Deslizar a AI Usage
+//   0x17: Deslizar a Music
+//   0x18: Deslizar a Weather
 #include <math.h>
 #include <Arduino_GFX_Library.h>
 #include <U8g2lib.h>  // solo se usan las fuentes u8g2_font_*
@@ -52,20 +58,27 @@
 #define TEXT_Y0 260
 #define TEXT_SPLIT 42  // filas 0..41 titulo (blanco), 42..73 artista (plata)
 
-// Botones tactiles de control de reproduccion
-#define BTN_PREV_X 136
-#define BTN_PLAY_X 233
-#define BTN_NEXT_X 330
+// Botones tactiles de control de reproduccion y volumen
+#define BTN_VOLDN_X 92
+#define BTN_PREV_X  158
+#define BTN_PLAY_X  233
+#define BTN_NEXT_X  308
+#define BTN_VOLUP_X 374
 #define BTN_MUSIC_Y 382
-#define BTN_IDLE_Y  412
+#define BTN_IDLE_Y  402
 
 #define PAGE_USAGE   0
 #define PAGE_MUSIC   1
 #define PAGE_WEATHER 2
 
-#define CMD_PREV 0x11
-#define CMD_PLAY 0x12
-#define CMD_NEXT 0x13
+#define CMD_PREV          0x11
+#define CMD_PLAY          0x12
+#define CMD_NEXT          0x13
+#define CMD_VOLDN         0x14
+#define CMD_VOLUP         0x15
+#define CMD_SWIPE_USAGE   0x16
+#define CMD_SWIPE_MUSIC   0x17
+#define CMD_SWIPE_WEATHER 0x18
 
 #define TCP_PORT 5678
 #define UDP_PORT 5679
@@ -137,9 +150,11 @@ static uint16_t vidFps = 12;
 static uint16_t vidCurFrame = 0;
 static uint32_t lastVidMs = 0;
 
-// Feedback visual al tocar un boton (0=ninguno, 1=prev, 2=play, 3=next)
+// Feedback visual al tocar un boton (0=ninguno, 1=prev, 2=play, 3=next, 4=vol-, 5=vol+)
 static uint8_t activeBtn = 0;
 static uint32_t activeBtnUntil = 0;
+static uint8_t curBrightness = 180;
+static uint32_t brightSaveAt = 0;
 
 // Pipeline de flush asincrono en Core 0
 static SemaphoreHandle_t semFlushStart = nullptr;
@@ -334,62 +349,121 @@ static void drawBatteryBadge() {
   int boltW = batChg ? 11 : 0;  // 8px rayo + 3px espacio
   int batW = 26;                // cuerpo 24px + borne 2px
   int innerW = boltW + batW + 5 + (int)tw;
-  int pillW = innerW + 18;
-  int pillX = CENTER - pillW / 2;
 
-  gfx->fillRoundRect(pillX, 10, pillW, 21, 10, 0x0841);
-  gfx->drawRoundRect(pillX, 10, pillW, 21, 10, 0x3186);
+  bool lightBg = false;
+  bool useShadow = false;
+  uint16_t outlineCol, boltCol, fillCol, txtCol;
 
-  int cx = pillX + 9;
+  if (activePage == PAGE_MUSIC) {
+    uint16_t *fb = gfx->getFramebuffer();
+    uint32_t lumSum = 0;
+    if (fb) {
+      for (int sx = 198; sx <= 268; sx += 10) {
+        uint16_t px = fb[20 * LCD_WIDTH + sx];
+        uint32_t r8 = ((px >> 11) & 31) * 255 / 31;
+        uint32_t g8 = ((px >> 5) & 63) * 255 / 63;
+        uint32_t b8 = (px & 31) * 255 / 31;
+        lumSum += (r8 * 77 + g8 * 150 + b8 * 29) >> 8;
+      }
+    }
+    uint32_t lum = lumSum / 8;
+    lightBg = (lum > 155);
+    useShadow = !lightBg;
+    if (lightBg) {
+      outlineCol = batChg ? 0x04A0 : 0x2945;
+      boltCol = 0xCC00;
+      fillCol = (batChg || batPct > 50) ? 0x04E0 : (batPct > 20 ? 0xCC00 : 0xC800);
+      txtCol = batChg ? 0x04A0 : ((batPct >= 0 && batPct <= 20) ? 0xC800 : 0x2104);
+    } else {
+      outlineCol = batChg ? 0x57F4 : 0xEF7D;
+      boltCol = 0xFFE0;
+      fillCol = (batChg || batPct > 50) ? 0x27EC : (batPct > 20 ? 0xFFE0 : 0xF986);
+      txtCol = batChg ? 0x87F0 : ((batPct >= 0 && batPct <= 20) ? 0xF986 : RGB565_WHITE);
+    }
+  } else if (activePage == PAGE_WEATHER) {
+    outlineCol = 0xDF1F;
+    boltCol = 0xFFE0;
+    fillCol = batChg ? 0x9FF3 : (batPct > 50 ? RGB565_WHITE : (batPct > 20 ? 0xFE60 : 0xFA8A));
+    txtCol = (batPct >= 0 && batPct <= 20) ? 0xFA8A : 0xDF1F;
+  } else {
+    outlineCol = batChg ? 0x47F4 : 0x9CF3;
+    boltCol = 0xFFE0;
+    fillCol = (batChg || batPct > 50) ? 0x07E0 : (batPct > 20 ? 0xFFE0 : 0xF800);
+    txtCol = batChg ? 0x87F0 : ((batPct >= 0 && batPct <= 20) ? 0xF800 : 0xCE79);
+  }
+
+  int cx = CENTER - innerW / 2;
   if (batChg) {
     int bx = cx;
-    int by = 14;
-    gfx->fillTriangle(bx + 5, by, bx, by + 6, bx + 4, by + 6, 0xFFE0);
-    gfx->fillTriangle(bx + 3, by + 5, bx + 8, by + 5, bx + 2, by + 12, 0xFFE0);
+    int by = 13;
+    if (useShadow) {
+      gfx->fillTriangle(bx + 6, by + 1, bx + 1, by + 7, bx + 5, by + 7, 0x0000);
+      gfx->fillTriangle(bx + 4, by + 6, bx + 9, by + 6, bx + 3, by + 13, 0x0000);
+    }
+    gfx->fillTriangle(bx + 5, by, bx, by + 6, bx + 4, by + 6, boltCol);
+    gfx->fillTriangle(bx + 3, by + 5, bx + 8, by + 5, bx + 2, by + 12, boltCol);
     cx += boltW;
   }
 
-  uint16_t outlineCol = batChg ? 0x07E0 : 0xCE79;
-  gfx->drawRoundRect(cx, 15, 24, 12, 2, outlineCol);
-  gfx->fillRect(cx + 24, 18, 2, 6, outlineCol);
+  if (useShadow) {
+    gfx->drawRoundRect(cx + 1, 15, 24, 12, 2, 0x0000);
+    gfx->fillRect(cx + 25, 18, 2, 6, 0x0000);
+  }
+  gfx->drawRoundRect(cx, 14, 24, 12, 2, outlineCol);
+  gfx->fillRect(cx + 24, 17, 2, 6, outlineCol);
 
   if (batPct > 0) {
     int fillW = (20 * batPct) / 100;
     if (fillW < 2) fillW = 2;
-    uint16_t fillCol = (batChg || batPct > 50) ? 0x07E0 : (batPct > 20 ? 0xFFE0 : 0xF800);
-    gfx->fillRect(cx + 2, 17, fillW, 8, fillCol);
+    gfx->fillRect(cx + 2, 16, fillW, 8, fillCol);
   }
 
-  uint16_t txtCol = batChg ? 0x87F0 : ((batPct >= 0 && batPct <= 20) ? 0xF800 : (batPct >= 0 ? RGB565_WHITE : 0xAD55));
+  if (useShadow) {
+    gfx->setTextColor(0x0000);
+    gfx->setCursor(cx + batW + 6, 25);
+    gfx->print(label);
+  }
   gfx->setTextColor(txtCol);
-  gfx->setCursor(cx + batW + 5, 25);
+  gfx->setCursor(cx + batW + 5, 24);
   gfx->print(label);
 }
 
 static void drawControls(int cy, bool isPlaying) {
   uint8_t hi = (millis() < activeBtnUntil) ? activeBtn : 0;
-  uint16_t cPrev = (hi == 1) ? 0x07FF : RGB565_WHITE;
-  uint16_t cPlay = (hi == 2) ? 0x07FF : RGB565_WHITE;
-  uint16_t cNext = (hi == 3) ? 0x07FF : RGB565_WHITE;
+  uint16_t cPrev  = (hi == 1) ? 0x07FF : RGB565_WHITE;
+  uint16_t cPlay  = (hi == 2) ? 0x07FF : RGB565_WHITE;
+  uint16_t cNext  = (hi == 3) ? 0x07FF : RGB565_WHITE;
+  uint16_t cVolDn = (hi == 4) ? 0x07FF : RGB565_WHITE;
+  uint16_t cVolUp = (hi == 5) ? 0x07FF : RGB565_WHITE;
+  int vcy = cy - 12;
+
+  // Vol -
+  gfx->drawCircle(BTN_VOLDN_X, vcy, 16, cVolDn);
+  gfx->fillRect(BTN_VOLDN_X - 7, vcy - 1, 15, 3, cVolDn);
 
   // Previous (|<)
-  gfx->fillRect(BTN_PREV_X - 16, cy - 12, 4, 24, cPrev);
-  gfx->fillTriangle(BTN_PREV_X - 10, cy, BTN_PREV_X + 12, cy - 12, BTN_PREV_X + 12, cy + 12, cPrev);
+  gfx->fillRect(BTN_PREV_X - 15, cy - 11, 4, 22, cPrev);
+  gfx->fillTriangle(BTN_PREV_X - 9, cy, BTN_PREV_X + 11, cy - 11, BTN_PREV_X + 11, cy + 11, cPrev);
 
   // Play / Pause circle
-  int r = isPlaying ? 28 : 24;
+  int r = isPlaying ? 26 : 23;
   gfx->drawCircle(BTN_PLAY_X, cy, r, cPlay);
   gfx->drawCircle(BTN_PLAY_X, cy, r - 1, cPlay);
   if (isPlaying) {
-    gfx->fillRect(BTN_PLAY_X - 9, cy - 11, 6, 22, cPlay);
-    gfx->fillRect(BTN_PLAY_X + 3, cy - 11, 6, 22, cPlay);
+    gfx->fillRect(BTN_PLAY_X - 8, cy - 10, 6, 20, cPlay);
+    gfx->fillRect(BTN_PLAY_X + 2, cy - 10, 6, 20, cPlay);
   } else {
-    gfx->fillTriangle(BTN_PLAY_X - 7, cy - 11, BTN_PLAY_X - 7, cy + 11, BTN_PLAY_X + 12, cy, cPlay);
+    gfx->fillTriangle(BTN_PLAY_X - 6, cy - 10, BTN_PLAY_X - 6, cy + 10, BTN_PLAY_X + 11, cy, cPlay);
   }
 
   // Next (>|)
-  gfx->fillTriangle(BTN_NEXT_X - 12, cy - 12, BTN_NEXT_X - 12, cy + 12, BTN_NEXT_X + 10, cy, cNext);
-  gfx->fillRect(BTN_NEXT_X + 12, cy - 12, 4, 24, cNext);
+  gfx->fillTriangle(BTN_NEXT_X - 11, cy - 11, BTN_NEXT_X - 11, cy + 11, BTN_NEXT_X + 9, cy, cNext);
+  gfx->fillRect(BTN_NEXT_X + 11, cy - 11, 4, 22, cNext);
+
+  // Vol +
+  gfx->drawCircle(BTN_VOLUP_X, vcy, 16, cVolUp);
+  gfx->fillRect(BTN_VOLUP_X - 7, vcy - 1, 15, 3, cVolUp);
+  gfx->fillRect(BTN_VOLUP_X - 1, vcy - 7, 3, 15, cVolUp);
 }
 
 static void drawTitleOverlay() {
@@ -724,11 +798,28 @@ static void initTouch() {
   Wire.setTimeOut(50);
 }
 
+static uint8_t stepPage(uint8_t cur, int dir) {
+  static const uint8_t order[3] = {PAGE_MUSIC, PAGE_USAGE, PAGE_WEATHER};
+  int idx = 0;
+  for (int i = 0; i < 3; i++) {
+    if (order[i] == cur) { idx = i; break; }
+  }
+  return order[(idx + dir + 3) % 3];
+}
+
+static uint8_t swipeCmdForPage(uint8_t pg) {
+  if (pg == PAGE_MUSIC) return CMD_SWIPE_MUSIC;
+  if (pg == PAGE_WEATHER) return CMD_SWIPE_WEATHER;
+  return CMD_SWIPE_USAGE;
+}
+
 static void pollTouch() {
   static uint32_t lastPoll = 0;
   static uint32_t lastTapMs = 0;
   static bool wasPressed = false;
   static uint8_t nackStreak = 0;
+  static int16_t tX0 = 0, tY0 = 0, tXl = 0, tYl = 0;
+  static uint32_t tStart = 0;
   if (!touch) return;
   uint32_t now = millis();
   if (now - lastPoll < 20) return;
@@ -748,27 +839,52 @@ static void pollTouch() {
     pressed = touch->getPoint(&x, &y, 1) > 0;
   }
 
-  if (pressed && !wasPressed && (now - lastTapMs >= 260)) {
-    x = constrain(x, 0, LCD_WIDTH - 1);
-    y = constrain(y, 0, LCD_HEIGHT - 1);
+  if (pressed && !wasPressed) {
+    tX0 = tXl = constrain(x, 0, LCD_WIDTH - 1);
+    tY0 = tYl = constrain(y, 0, LCD_HEIGHT - 1);
+    tStart = now;
+  } else if (pressed) {
+    tXl = constrain(x, 0, LCD_WIDTH - 1);
+    tYl = constrain(y, 0, LCD_HEIGHT - 1);
+  } else if (wasPressed) {
+    int dx = tXl - tX0;
+    int dy = tYl - tY0;
+    uint32_t dt = now - tStart;
 
-    int minY = (activePage == PAGE_MUSIC) ? 300 : 340;
-    if (y >= minY) {
-      lastTapMs = now;
-      if (x < 185) {
-        activeBtn = 1;
-        sendCtrlCmd(CMD_PREV);
-      } else if (x <= 281) {
-        activeBtn = 2;
-        sendCtrlCmd(CMD_PLAY);
-      } else {
-        activeBtn = 3;
-        sendCtrlCmd(CMD_NEXT);
+    if (abs(dx) >= 70 && abs(dx) * 2 > abs(dy) * 3 && dt < 900) {
+      int dir = (dx < 0) ? 1 : -1;  // deslizar izquierda = siguiente, derecha = anterior
+      pageExplicit = true;
+      activePage = stepPage(activePage, dir);
+      activeBtn = 0;
+      sendCtrlCmd(swipeCmdForPage(activePage));
+      renderActivePage();
+    } else if (abs(dx) < 45 && abs(dy) < 45 && dt < 1000) {
+      int minY = (activePage == PAGE_MUSIC) ? 330 : 356;
+      if (tY0 >= minY) {
+        uint8_t btn;
+        uint8_t cmd;
+        uint32_t minGap;
+        if (tX0 < 124) {
+          btn = 4; cmd = CMD_VOLDN; minGap = 120;
+        } else if (tX0 < 194) {
+          btn = 1; cmd = CMD_PREV; minGap = 240;
+        } else if (tX0 <= 272) {
+          btn = 2; cmd = CMD_PLAY; minGap = 240;
+        } else if (tX0 <= 342) {
+          btn = 3; cmd = CMD_NEXT; minGap = 240;
+        } else {
+          btn = 5; cmd = CMD_VOLUP; minGap = 120;
+        }
+        if (now - lastTapMs >= minGap) {
+          lastTapMs = now;
+          activeBtn = btn;
+          activeBtnUntil = now + 200;
+          sendCtrlCmd(cmd);
+          if (activePage == PAGE_WEATHER) weatherScreen();
+          else if (activePage == PAGE_USAGE) usageScreen();
+          else renderMusicFrame();
+        }
       }
-      activeBtnUntil = now + 220;
-      if (activePage == PAGE_WEATHER) weatherScreen();
-      else if (activePage == PAGE_USAGE) usageScreen();
-      else renderMusicFrame();
     }
   }
   wasPressed = pressed;
@@ -898,6 +1014,15 @@ static void handleStream(Stream *link) {
       uint8_t d;
       while (rem-- && readN(link, &d, 1)) {}
     }
+  } else if (type == 15 && len == 1) {
+    uint8_t br;
+    if (!readN(link, &br, 1)) return;
+    if (br < 12) br = 12;
+    curBrightness = br;
+    waitFlush();  // evitar colision QSPI con Core 0
+    panel->setBrightness(curBrightness);
+    brightSaveAt = millis() + 800;
+    link->write(0x06);
   } else if (type == 4 && len < 1024) {
     static char u[1025];
     if (!readN(link, (uint8_t *)u, len)) return;
@@ -1023,7 +1148,15 @@ void setup() {
   gfx1->begin(GFX_SKIP_OUTPUT_BEGIN);
   gfx0->setUTF8Print(true);
   gfx1->setUTF8Print(true);
-  panel->setBrightness(180);
+  {
+    Preferences prefs;
+    if (prefs.begin("npcfg", true)) {
+      curBrightness = prefs.getUChar("bright", 180);
+      if (curBrightness < 12) curBrightness = 12;
+      prefs.end();
+    }
+  }
+  panel->setBrightness(curBrightness);
   initTouch();
   refreshBattery(true);
   initWifiFromNvs();
@@ -1046,6 +1179,15 @@ void loop() {
 
   pollTouch();
   refreshBattery(false);
+
+  if (brightSaveAt && (int32_t)(millis() - brightSaveAt) >= 0) {
+    brightSaveAt = 0;
+    Preferences prefs;
+    if (prefs.begin("npcfg", false)) {
+      prefs.putUChar("bright", curBrightness);
+      prefs.end();
+    }
+  }
 
   if (activeBtn && millis() >= activeBtnUntil) {
     activeBtn = 0;
