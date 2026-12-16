@@ -40,6 +40,13 @@
 #define BAND_Y0 248
 #define BAND_Y1 430
 
+// Banner de texto anti-aliased (enviado por PC como 4-bit alpha, 380x74 = 14 KB)
+#define TEXT_W 380
+#define TEXT_H 74
+#define TEXT_X0 ((LCD_WIDTH - TEXT_W) / 2)
+#define TEXT_Y0 260
+#define TEXT_SPLIT 42  // filas 0..41 titulo (blanco), 42..73 artista (plata)
+
 // Botones tactiles de control de reproduccion
 #define BTN_PREV_X 136
 #define BTN_PLAY_X 233
@@ -60,13 +67,15 @@ Arduino_CO5300 *panel = new Arduino_CO5300(
   bus, LCD_RESET, LCD_ROTATION, LCD_WIDTH, LCD_HEIGHT, 6, 0, 0, 0);
 
 // Doble framebuffer en PSRAM: mientras Core 0 envia uno por QSPI DMA,
-// Core 1 ya renderiza el siguiente frame en el otro (~40-45 FPS).
+// Core 1 ya renderiza el siguiente frame en el otro (~40 FPS).
 Arduino_Canvas *gfx0 = new Arduino_Canvas(LCD_WIDTH, LCD_HEIGHT, panel);
 Arduino_Canvas *gfx1 = new Arduino_Canvas(LCD_WIDTH, LCD_HEIGHT, panel);
 Arduino_Canvas *gfx = gfx0;
 
 // Tactil CST820 (H0175Y003AMT003, I2C 0x15) leido directo por Wire (sin SensorLib)
 static bool cst820Inited = false;
+static int16_t lastTapX = -1, lastTapY = -1;
+static uint32_t tapRingUntil = 0;
 
 // Wi-Fi TCP + descubrimiento UDP
 static WiFiServer tcpServer(TCP_PORT);
@@ -77,8 +86,10 @@ static bool wifiWasConnected = false;
 static uint32_t lastBeaconMs = 0;
 static Stream *activeLink = &Serial;
 
-// artBuf (200x200 = 80 KB) vive en SRAM interna para no competir con el bus PSRAM de QSPI DMA
+// artBuf (200x200 = 80 KB) y textAlpha (14 KB) en SRAM interna
 static uint16_t *artBuf = nullptr;
+static uint8_t textAlpha[(TEXT_W * TEXT_H) / 2];
+static bool hasTextImg = false;
 static uint16_t lineBuf[LCD_WIDTH];
 static int16_t circleX0[LCD_HEIGHT], circleX1[LCD_HEIGHT];
 static bool hasArt = false;
@@ -127,7 +138,19 @@ static void submitFlush(Arduino_Canvas *c) {
   }
 }
 
-// Rotacion en SRAM interna -> burst memcpy a PSRAM (~8-10 ms por frame)
+static inline uint16_t blendTo(uint16_t bg, uint8_t a, uint32_t tr, uint32_t tg, uint32_t tb) {
+  if (a == 0) return bg;
+  if (a >= 15) return (uint16_t)((tr << 11) | (tg << 5) | tb);
+  uint32_t r = (bg >> 11) & 31;
+  uint32_t g = (bg >> 5) & 63;
+  uint32_t b = bg & 31;
+  r += ((tr - r) * a) >> 4;
+  g += ((tg - g) * a) >> 4;
+  b += ((tb - b) * a) >> 4;
+  return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+// Rotacion en SRAM interna + mezcla anti-aliased del banner de texto -> burst memcpy a PSRAM
 static void renderRotated(uint16_t *fb, int32_t ca, int32_t sa) {
   const int32_t cFixed = (ART_CENTER << 16) + 32768;
   const uint16_t *src = artBuf;
@@ -147,6 +170,23 @@ static void renderRotated(uint16_t *fb, int32_t ca, int32_t sa) {
         dst[i] = (px >> 2) & 0x39E7;
         u += ca;
         v += sa;
+      }
+      // Superponer texto anti-aliased enviado por PC (TrueType suave)
+      if (hasTextImg && y >= TEXT_Y0 && y < TEXT_Y0 + TEXT_H) {
+        int ty = y - TEXT_Y0;
+        const uint8_t *arow = textAlpha + ty * (TEXT_W / 2);
+        bool isTitle = (ty < TEXT_SPLIT);
+        uint32_t tr = isTitle ? 31 : 25;
+        uint32_t tg = isTitle ? 63 : 50;
+        uint32_t tb = isTitle ? 31 : 25;
+        int sx0 = max(x0, TEXT_X0);
+        int sx1 = min(x1, TEXT_X0 + TEXT_W - 1);
+        for (int sx = sx0; sx <= sx1; sx++) {
+          int tx = sx - TEXT_X0;
+          uint8_t packed = arow[tx >> 1];
+          uint8_t a = (tx & 1) ? (packed & 0x0F) : (packed >> 4);
+          if (a) lineBuf[sx] = blendTo(lineBuf[sx], a, tr, tg, tb);
+        }
       }
     } else {
       for (int i = 0; i < count; i++) {
@@ -194,12 +234,11 @@ static String fitText(const String &s, int maxW) {
 static void cacheMusicText() {
   int16_t x1, y1; uint16_t w, h;
   gfx->setFont(u8g2_font_wqy16_t_gb2312);
-  gfx->setTextSize(2);
-  fitTitle = fitText(curTitle, 390);
+  gfx->setTextSize(1);
+  fitTitle = fitText(curTitle, 380);
   gfx->getTextBounds(fitTitle.c_str(), 0, 0, &x1, &y1, &w, &h);
   titleX = max(36, (LCD_WIDTH - (int)w) / 2);
 
-  gfx->setTextSize(1);
   fitArtist = fitText(curArtist, 360);
   gfx->getTextBounds(fitArtist.c_str(), 0, 0, &x1, &y1, &w, &h);
   artistX = max(36, (LCD_WIDTH - (int)w) / 2);
@@ -240,18 +279,24 @@ static void drawControls(int cy, bool isPlaying) {
   // Next (>|)
   gfx->fillTriangle(BTN_NEXT_X - 12, cy - 12, BTN_NEXT_X - 12, cy + 12, BTN_NEXT_X + 10, cy, cNext);
   gfx->fillRect(BTN_NEXT_X + 12, cy - 12, 4, 24, cNext);
+
+  if (lastTapX >= 0 && millis() < tapRingUntil) {
+    gfx->drawCircle(lastTapX, lastTapY, 18, 0x07FF);
+    gfx->drawCircle(lastTapX, lastTapY, 17, 0x07FF);
+  }
 }
 
 static void drawTitleOverlay() {
-  gfx->setFont(u8g2_font_wqy16_t_gb2312);
-  gfx->setTextSize(2);
-  gfx->setTextColor(RGB565_WHITE);
-  gfx->setCursor(titleX, 294);
-  gfx->print(fitTitle);
-  gfx->setTextSize(1);
-  gfx->setTextColor(0xCE79);
-  gfx->setCursor(artistX, 330);
-  gfx->print(fitArtist);
+  if (!hasTextImg) {
+    gfx->setFont(u8g2_font_wqy16_t_gb2312);
+    gfx->setTextSize(1);
+    gfx->setTextColor(RGB565_WHITE);
+    gfx->setCursor(titleX, 294);
+    gfx->print(fitTitle);
+    gfx->setTextColor(0xCE79);
+    gfx->setCursor(artistX, 324);
+    gfx->print(fitArtist);
+  }
   drawControls(BTN_MUSIC_Y, true);
 }
 
@@ -263,6 +308,21 @@ static void renderMusicFrame() {
 
   if (!hasArt || !artBuf) {
     gfx->fillScreen(RGB565_BLACK);
+    if (hasTextImg) {
+      for (int ty = 0; ty < TEXT_H; ty++) {
+        const uint8_t *arow = textAlpha + ty * (TEXT_W / 2);
+        bool isTitle = (ty < TEXT_SPLIT);
+        uint32_t tr = isTitle ? 31 : 25;
+        uint32_t tg = isTitle ? 63 : 50;
+        uint32_t tb = isTitle ? 31 : 25;
+        uint16_t *row = fb + (TEXT_Y0 + ty) * LCD_WIDTH + TEXT_X0;
+        for (int tx = 0; tx < TEXT_W; tx++) {
+          uint8_t packed = arow[tx >> 1];
+          uint8_t a = (tx & 1) ? (packed & 0x0F) : (packed >> 4);
+          if (a) row[tx] = blendTo(0, a, tr, tg, tb);
+        }
+      }
+    }
     drawTitleOverlay();
     submitFlush(gfx);
     return;
@@ -501,11 +561,12 @@ static void pollTouch() {
   uint8_t buf[6] = {0};
   Wire.beginTransmission(TOUCH_ADDR_CST820);
   Wire.write(0x01);  // CST820_REG_GESTURE
-  if (Wire.endTransmission(true) != 0) {
+  // CST820 requiere repeated-start (endTransmission(false)), igual que i2c_master_transmit_receive en esp32test
+  if (Wire.endTransmission(false) != 0) {
     wasPressed = false;
     return;
   }
-  if (Wire.requestFrom((uint8_t)TOUCH_ADDR_CST820, (uint8_t)6) != 6) {
+  if (Wire.requestFrom((uint8_t)TOUCH_ADDR_CST820, (uint8_t)6, (uint8_t)true) != 6) {
     wasPressed = false;
     return;
   }
@@ -517,13 +578,17 @@ static void pollTouch() {
 
   uint8_t fingers = buf[1];
   bool pressed = (fingers > 0);
-  if (pressed && !wasPressed && (now - lastTapMs >= 300)) {
+  if (pressed && !wasPressed && (now - lastTapMs >= 260)) {
     int x = ((buf[2] & 0x0F) << 8) | buf[3];
     int y = ((buf[4] & 0x0F) << 8) | buf[5];
     if (x >= LCD_WIDTH) x = LCD_WIDTH - 1;
     if (y >= LCD_HEIGHT) y = LCD_HEIGHT - 1;
 
-    int minY = playing ? 310 : 350;
+    lastTapX = x;
+    lastTapY = y;
+    tapRingUntil = now + 260;
+
+    int minY = playing ? 300 : 340;
     if (y >= minY) {
       lastTapMs = now;
       if (x < 185) {
@@ -536,9 +601,9 @@ static void pollTouch() {
         activeBtn = 3;
         sendCtrlCmd(CMD_NEXT);
       }
-      activeBtnUntil = now + 180;
-      if (!playing) usageScreen();
+      activeBtnUntil = now + 220;
     }
+    if (!playing) usageScreen();
   }
   wasPressed = pressed;
 }
@@ -616,6 +681,11 @@ static void handleStream(Stream *link) {
     if (playing) renderMusicFrame();
     link->write(0x06);
   } else if (type == 7 && len == 0) {
+    link->write(0x06);
+  } else if (type == 9 && len == sizeof(textAlpha)) {
+    if (!readN(link, textAlpha, sizeof(textAlpha))) return;
+    hasTextImg = true;
+    if (playing) renderMusicFrame();
     link->write(0x06);
   } else if (type == 8 && len < 256) {
     static char wbuf[257];

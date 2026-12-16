@@ -25,7 +25,7 @@ import tkinter as tk
 from tkinter import messagebox
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 import pystray
 import serial
 from serial.tools import list_ports
@@ -35,6 +35,9 @@ from winsdk.windows.media.control import (
 from winsdk.windows.storage.streams import Buffer, InputStreamOptions
 
 ART = 200
+TEXT_W = 380
+TEXT_H = 74
+TEXT_SPLIT = 42
 USAGE_EVERY = 20  # seconds between `agy usage --json` polls
 ESPRESSIF_VID = 0x303A
 BRIDGE_VIDS = {0x10C4, 0x1A86, 0x0403}  # CP210x, CH340/CH343, FTDI
@@ -396,6 +399,60 @@ def to_rgb565(data: bytes) -> bytes:
     return v.astype("<u2").tobytes()
 
 
+def _load_font(size: int, bold: bool = True):
+    windir = os.environ.get("WINDIR", r"C:\Windows")
+    fonts_dir = os.path.join(windir, "Fonts")
+    names = (
+        ["msjhbd.ttc", "YuGothB.ttc", "msyhbd.ttc", "meiryob.ttc", "seguisb.ttf", "msjh.ttc"]
+        if bold
+        else ["msjh.ttc", "YuGothM.ttc", "msyh.ttc", "meiryo.ttc", "segoeui.ttf"]
+    )
+    for name in names:
+        p = os.path.join(fonts_dir, name)
+        if os.path.isfile(p):
+            try:
+                return ImageFont.truetype(p, size)
+            except Exception:
+                continue
+    return ImageFont.load_default()
+
+
+def _fit_ttf(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> str:
+    if not text:
+        return ""
+    if draw.textlength(text, font=font) <= max_w:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if draw.textlength(text[:mid] + "…", font=font) <= max_w:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo] + "…" if lo > 0 else ""
+
+
+def render_text_banner(title: str, artist: str) -> bytes:
+    img = Image.new("L", (TEXT_W, TEXT_H), 0)
+    draw = ImageDraw.Draw(img)
+    f_title = _load_font(27, bold=True)
+    f_artist = _load_font(18, bold=False)
+
+    t = _fit_ttf(draw, title.strip(), f_title, TEXT_W - 12)
+    a = _fit_ttf(draw, artist.strip(), f_artist, TEXT_W - 24)
+
+    if t:
+        tw = draw.textlength(t, font=f_title)
+        draw.text(((TEXT_W - tw) / 2, 5), t, fill=255, font=f_title)
+    if a:
+        aw = draw.textlength(a, font=f_artist)
+        draw.text(((TEXT_W - aw) / 2, TEXT_SPLIT + 4), a, fill=255, font=f_artist)
+
+    arr = (np.asarray(img, dtype=np.uint8) >> 4)  # 0..15
+    packed = (arr[:, 0::2] << 4) | arr[:, 1::2]
+    return packed.tobytes()
+
+
 async def read_thumb(ref):
     if ref is None:
         return None
@@ -640,6 +697,11 @@ async def run_session(link, mgr):
                     last = key
                     set_status(f"{p.title} - {p.artist}", connected=True)
                     send_packet(link, 1, f"{p.title}\n{p.artist}".encode("utf-8"))
+                    try:
+                        banner = render_text_banner(p.title or "", p.artist or "")
+                        send_packet(link, 9, banner)
+                    except Exception as e:
+                        log.warning("render_text_banner failed: %s", e)
                     try:
                         art = to_rgb565(await read_thumb(p.thumbnail))
                         send_art(link, art)
