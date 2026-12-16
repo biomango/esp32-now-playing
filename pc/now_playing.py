@@ -22,10 +22,10 @@ import tempfile
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageSequence
 import pystray
 import serial
 from serial.tools import list_ports
@@ -34,7 +34,13 @@ from winsdk.windows.media.control import (
 )
 from winsdk.windows.storage.streams import Buffer, InputStreamOptions
 
+try:
+    import cv2
+except Exception:
+    cv2 = None
+
 ART = 200
+MAX_VID_FRAMES = 48
 TEXT_W = 380
 TEXT_H = 74
 TEXT_SPLIT = 42
@@ -73,7 +79,11 @@ _status_text = "Waiting for ESP32-S3 (USB or Wi-Fi)..."
 _tray_icon = None
 _pending_cmds: list[int] = []
 _pending_wifi_creds: tuple[str, str] | None = None
-_wifi_lock = threading.Lock()
+_pending_mode_sync = False
+_pending_video_path: str | None = None
+_state_lock = threading.Lock()
+_display_mode = "cd"  # "cd" or "video"
+_video_path: str | None = None
 
 
 def load_config() -> dict:
@@ -470,8 +480,96 @@ def send_media_key(vk: int):
         log.warning("media key failed: %s", e)
 
 
+def get_spotify_session(mgr):
+    try:
+        for s in mgr.get_sessions():
+            app_id = (s.source_app_user_model_id or "").lower()
+            if "spotify" in app_id:
+                return s
+    except Exception as e:
+        log.warning("get_sessions error: %s", e)
+    return None
+
+
+def img_to_rgb565(img: Image.Image) -> bytes:
+    sq = ImageOps.fit(img.convert("RGB"), (ART, ART), Image.LANCZOS)
+    a = np.asarray(sq, dtype=np.uint16)
+    v = ((a[..., 0] >> 3) << 11) | ((a[..., 1] >> 2) << 5) | (a[..., 2] >> 3)
+    return v.astype("<u2").tobytes()
+
+
+def load_video_frames(path: str) -> tuple[list[bytes], int]:
+    ext = os.path.splitext(path)[1].lower()
+    frames: list[bytes] = []
+    fps = 12
+    if ext in (".gif", ".webp"):
+        im = Image.open(path)
+        durations = []
+        raw_frames = []
+        for frame in ImageSequence.Iterator(im):
+            raw_frames.append(frame.copy())
+            durations.append(frame.info.get("duration", 80) or 80)
+        if not raw_frames:
+            return [], 12
+        avg_ms = sum(durations) / len(durations)
+        src_fps = max(1.0, min(30.0, 1000.0 / avg_ms))
+        step = max(1.0, len(raw_frames) / MAX_VID_FRAMES)
+        fps = max(1, min(24, round(src_fps / step)))
+        idx = 0.0
+        while int(idx) < len(raw_frames) and len(frames) < MAX_VID_FRAMES:
+            frames.append(img_to_rgb565(raw_frames[int(idx)]))
+            idx += step
+        return frames, fps
+
+    if cv2 is not None:
+        cap = cv2.VideoCapture(path)
+        if not cap.isOpened():
+            return [], 12
+        src_fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+        target_fps = min(12.0, src_fps)
+        step = max(1, round(src_fps / target_fps))
+        fps = max(1, min(20, round(src_fps / step)))
+        n = 0
+        while len(frames) < MAX_VID_FRAMES:
+            ok, bgr = cap.read()
+            if not ok:
+                break
+            if n % step == 0:
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                frames.append(img_to_rgb565(Image.fromarray(rgb)))
+            n += 1
+        cap.release()
+        return frames, fps
+
+    return [], 12
+
+
+def send_video(link, path: str) -> bool:
+    if not path or not os.path.isfile(path):
+        return False
+    set_status("Loading video/GIF...", connected=True)
+    frames, fps = load_video_frames(path)
+    if not frames:
+        log.warning("No frames decoded from %s", path)
+        return False
+    log.info("Uploading %d frames @ %d fps from %s", len(frames), fps, path)
+    if not send_packet(link, 10, struct.pack("<HH", len(frames), fps)):
+        return False
+    strip = 25
+    row_bytes = ART * 2
+    for fi, rgb565 in enumerate(frames):
+        if _stop_event.is_set():
+            return False
+        for y in range(0, ART, strip):
+            h = min(strip, ART - y)
+            chunk = rgb565[y * row_bytes : (y + h) * row_bytes]
+            send_packet(link, 11, struct.pack("<HHH", fi, y, h) + chunk)
+    log.info("Video upload complete (%d frames)", len(frames))
+    return True
+
+
 async def handle_cmd(cmd: int, mgr):
-    s = mgr.get_current_session()
+    s = get_spotify_session(mgr)
     ok = False
     try:
         if s is not None:
@@ -482,12 +580,12 @@ async def handle_cmd(cmd: int, mgr):
             elif cmd == CMD_NEXT:
                 ok = await s.try_skip_next_async()
     except Exception as e:
-        log.warning("winsdk media control error: %s", e)
+        log.warning("winsdk Spotify control error: %s", e)
     if not ok:
         vk = {CMD_PREV: VK_MEDIA_PREV_TRACK, CMD_PLAY: VK_MEDIA_PLAY_PAUSE, CMD_NEXT: VK_MEDIA_NEXT_TRACK}.get(cmd)
         if vk is not None:
             send_media_key(vk)
-    log.info("Touch cmd 0x%02X handled (winsdk=%s)", cmd, ok)
+    log.info("Touch cmd 0x%02X handled (spotify=%s)", cmd, ok)
 
 
 def drain_touch_cmds(link):
@@ -623,7 +721,7 @@ def probe_wifi(saved_ip: str | None = None):
 
 
 async def run_session(link, mgr):
-    global _pending_wifi_creds
+    global _pending_wifi_creds, _pending_mode_sync, _pending_video_path
     last = None
     was_playing = None
     next_usage = 0.0
@@ -635,22 +733,50 @@ async def run_session(link, mgr):
     cached_active = "@ACTIVE|0|AI Idle"
     last_sent_panel = None
 
+    # On new connection, upload saved video if in video mode and sync display mode
+    with _state_lock:
+        init_mode = _display_mode
+        init_vid = _video_path
+    if init_mode == "video" and init_vid and os.path.isfile(init_vid):
+        await asyncio.to_thread(send_video, link, init_vid)
+    send_packet(link, 12, bytes([1 if init_mode == "video" else 0]))
+
     while not _stop_event.is_set():
         drain_touch_cmds(link)
         while _pending_cmds:
             cmd = _pending_cmds.pop(0)
             await handle_cmd(cmd, mgr)
 
-        # Send pending Wi-Fi credentials if user configured them in tray menu
         creds = None
-        with _wifi_lock:
+        new_vid = None
+        sync_mode = False
+        with _state_lock:
             if _pending_wifi_creds is not None:
                 creds = _pending_wifi_creds
                 _pending_wifi_creds = None
+            if _pending_video_path is not None:
+                new_vid = _pending_video_path
+                _pending_video_path = None
+            if _pending_mode_sync:
+                sync_mode = True
+                _pending_mode_sync = False
+            cur_mode = _display_mode
+
         if creds is not None:
             ssid, pw = creds
             ok = send_packet(link, 8, f"{ssid}\n{pw}".encode("utf-8"))
             log.info("Sent Wi-Fi credentials for SSID '%s' (ack=%s)", ssid, ok)
+
+        if new_vid is not None:
+            if await asyncio.to_thread(send_video, link, new_vid):
+                send_packet(link, 12, bytes([1]))
+                set_status(f"Connected ({link.label}) - Video", connected=True)
+            sync_mode = False
+
+        if sync_mode:
+            send_packet(link, 12, bytes([1 if cur_mode == "video" else 0]))
+            if cur_mode == "cd":
+                last = None  # re-send current Spotify album art
 
         now = time.time()
         if now >= next_ping:
@@ -666,7 +792,7 @@ async def run_session(link, mgr):
                 cached_usage = usage
                 cached_consuming = consuming_grp
                 panel_dirty = True
-                next_active = 0.0  # refresh active line immediately with consuming group
+                next_active = 0.0
 
         if now >= next_active:
             next_active = now + 10.0
@@ -682,7 +808,7 @@ async def run_session(link, mgr):
 
         if now >= next_media:
             next_media = now + 0.5
-            s = mgr.get_current_session()
+            s = get_spotify_session(mgr)
             is_playing = bool(s and s.get_playback_info().playback_status == 4)
             if is_playing != was_playing:
                 was_playing = is_playing
@@ -695,18 +821,19 @@ async def run_session(link, mgr):
                 key = (p.title, p.artist)
                 if key != last:
                     last = key
-                    set_status(f"{p.title} - {p.artist}", connected=True)
+                    set_status(f"Spotify: {p.title} - {p.artist}", connected=True)
                     send_packet(link, 1, f"{p.title}\n{p.artist}".encode("utf-8"))
                     try:
                         banner = render_text_banner(p.title or "", p.artist or "")
                         send_packet(link, 9, banner)
                     except Exception as e:
                         log.warning("render_text_banner failed: %s", e)
-                    try:
-                        art = to_rgb565(await read_thumb(p.thumbnail))
-                        send_art(link, art)
-                    except Exception:
-                        send_packet(link, 3, b"")
+                    if cur_mode == "cd":
+                        try:
+                            art = to_rgb565(await read_thumb(p.thumbnail))
+                            send_art(link, art)
+                        except Exception:
+                            send_packet(link, 3, b"")
         await asyncio.sleep(0.05)
 
 
@@ -781,7 +908,7 @@ def open_wifi_dialog():
             cfg["ssid"] = ssid
             save_config(cfg)
             global _pending_wifi_creds
-            with _wifi_lock:
+            with _state_lock:
                 _pending_wifi_creds = (ssid, pw)
             messagebox.showinfo(
                 "Wi-Fi Sent",
@@ -799,11 +926,76 @@ def open_wifi_dialog():
     threading.Thread(target=_ui, daemon=True).start()
 
 
+def open_video_picker():
+    def _ui():
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        path = filedialog.askopenfilename(
+            parent=root,
+            title="Select Looping Video or GIF",
+            filetypes=[
+                ("Video / GIF", "*.gif *.webp *.mp4 *.mov *.webm *.avi"),
+                ("All files", "*.*"),
+            ],
+        )
+        root.destroy()
+        if not path:
+            return
+        global _display_mode, _video_path, _pending_video_path
+        cfg = load_config()
+        cfg["display_mode"] = "video"
+        cfg["video_path"] = path
+        save_config(cfg)
+        with _state_lock:
+            _display_mode = "video"
+            _video_path = path
+            _pending_video_path = path
+        if _tray_icon is not None:
+            try:
+                _tray_icon.update_menu()
+            except Exception:
+                pass
+
+    threading.Thread(target=_ui, daemon=True).start()
+
+
 def run_tray(fixed_target: str | None):
-    global _tray_icon
+    global _tray_icon, _display_mode, _video_path
+
+    cfg = load_config()
+    _display_mode = cfg.get("display_mode", "cd")
+    _video_path = cfg.get("video_path")
 
     t = threading.Thread(target=lambda: asyncio.run(worker_main(fixed_target)), daemon=True)
     t.start()
+
+    def on_mode_cd(icon, item):
+        global _display_mode, _pending_mode_sync
+        c = load_config()
+        c["display_mode"] = "cd"
+        save_config(c)
+        with _state_lock:
+            _display_mode = "cd"
+            _pending_mode_sync = True
+        icon.update_menu()
+
+    def on_mode_video(icon, item):
+        global _display_mode, _pending_mode_sync, _pending_video_path
+        if not _video_path or not os.path.isfile(_video_path):
+            open_video_picker()
+            return
+        c = load_config()
+        c["display_mode"] = "video"
+        save_config(c)
+        with _state_lock:
+            _display_mode = "video"
+            _pending_video_path = _video_path
+            _pending_mode_sync = True
+        icon.update_menu()
+
+    def on_select_video(icon, item):
+        open_video_picker()
 
     def on_set_wifi(icon, item):
         open_wifi_dialog()
@@ -820,6 +1012,10 @@ def run_tray(fixed_target: str | None):
 
     menu = pystray.Menu(
         pystray.MenuItem(lambda item: _status_text, None, enabled=False),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Mode: Spinning CD Cover", on_mode_cd, checked=lambda item: _display_mode == "cd", radio=True),
+        pystray.MenuItem("Mode: Looping Video / GIF", on_mode_video, checked=lambda item: _display_mode == "video", radio=True),
+        pystray.MenuItem("Select Video / GIF...", on_select_video),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Set ESP32 Wi-Fi...", on_set_wifi),
         pystray.MenuItem("Open Log", on_open_log),

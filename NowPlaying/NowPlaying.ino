@@ -72,7 +72,8 @@ Arduino_Canvas *gfx0 = new Arduino_Canvas(LCD_WIDTH, LCD_HEIGHT, panel);
 Arduino_Canvas *gfx1 = new Arduino_Canvas(LCD_WIDTH, LCD_HEIGHT, panel);
 Arduino_Canvas *gfx = gfx0;
 
-// Tactil CST820 (H0175Y003AMT003, I2C 0x15) leido directo por Wire (sin SensorLib)
+// Tactil: auto-detecta CST820 (0x15) o CST9217 (0x5A) directo por Wire (sin SensorLib)
+static uint8_t gTouchAddr = 0;
 static bool cst820Inited = false;
 static int16_t lastTapX = -1, lastTapY = -1;
 static uint32_t tapRingUntil = 0;
@@ -91,7 +92,9 @@ static uint16_t *artBuf = nullptr;
 static uint8_t textAlpha[(TEXT_W * TEXT_H) / 2];
 static bool hasTextImg = false;
 static uint16_t lineBuf[LCD_WIDTH];
+static uint16_t vidSrcRow[ART];
 static int16_t circleX0[LCD_HEIGHT], circleX1[LCD_HEIGHT];
+static uint8_t scaleMap[LCD_WIDTH];
 static bool hasArt = false;
 static bool playing = false;
 static String curTitle, curArtist;
@@ -100,6 +103,16 @@ static int titleX = 36, artistX = 36;
 static String usageTxt;  // ultimo informe de cuota recibido
 static float angleDeg = 0.0f;
 static uint32_t lastRotMs = 0;
+
+// Modo de visualizacion: 0 = portada CD giratoria, 1 = video/GIF en bucle (PSRAM)
+#define MAX_VID_FRAMES 48
+static uint8_t displayMode = 0;
+static uint16_t *vidBuf = nullptr;
+static uint16_t vidTotalFrames = 0;
+static uint16_t vidLoadedFrames = 0;
+static uint16_t vidFps = 12;
+static uint16_t vidCurFrame = 0;
+static uint32_t lastVidMs = 0;
 
 // Feedback visual al tocar un boton (0=ninguno, 1=prev, 2=play, 3=next)
 static uint8_t activeBtn = 0;
@@ -150,6 +163,24 @@ static inline uint16_t blendTo(uint16_t bg, uint8_t a, uint32_t tr, uint32_t tg,
   return (uint16_t)((r << 11) | (g << 5) | b);
 }
 
+static inline void blendTextRow(int y, int x0, int x1) {
+  if (!hasTextImg || y < TEXT_Y0 || y >= TEXT_Y0 + TEXT_H) return;
+  int ty = y - TEXT_Y0;
+  const uint8_t *arow = textAlpha + ty * (TEXT_W / 2);
+  bool isTitle = (ty < TEXT_SPLIT);
+  uint32_t tr = isTitle ? 31 : 25;
+  uint32_t tg = isTitle ? 63 : 50;
+  uint32_t tb = isTitle ? 31 : 25;
+  int sx0 = max(x0, TEXT_X0);
+  int sx1 = min(x1, TEXT_X0 + TEXT_W - 1);
+  for (int sx = sx0; sx <= sx1; sx++) {
+    int tx = sx - TEXT_X0;
+    uint8_t packed = arow[tx >> 1];
+    uint8_t a = (tx & 1) ? (packed & 0x0F) : (packed >> 4);
+    if (a) lineBuf[sx] = blendTo(lineBuf[sx], a, tr, tg, tb);
+  }
+}
+
 // Rotacion en SRAM interna + mezcla anti-aliased del banner de texto -> burst memcpy a PSRAM
 static void renderRotated(uint16_t *fb, int32_t ca, int32_t sa) {
   const int32_t cFixed = (ART_CENTER << 16) + 32768;
@@ -171,28 +202,41 @@ static void renderRotated(uint16_t *fb, int32_t ca, int32_t sa) {
         u += ca;
         v += sa;
       }
-      // Superponer texto anti-aliased enviado por PC (TrueType suave)
-      if (hasTextImg && y >= TEXT_Y0 && y < TEXT_Y0 + TEXT_H) {
-        int ty = y - TEXT_Y0;
-        const uint8_t *arow = textAlpha + ty * (TEXT_W / 2);
-        bool isTitle = (ty < TEXT_SPLIT);
-        uint32_t tr = isTitle ? 31 : 25;
-        uint32_t tg = isTitle ? 63 : 50;
-        uint32_t tb = isTitle ? 31 : 25;
-        int sx0 = max(x0, TEXT_X0);
-        int sx1 = min(x1, TEXT_X0 + TEXT_W - 1);
-        for (int sx = sx0; sx <= sx1; sx++) {
-          int tx = sx - TEXT_X0;
-          uint8_t packed = arow[tx >> 1];
-          uint8_t a = (tx & 1) ? (packed & 0x0F) : (packed >> 4);
-          if (a) lineBuf[sx] = blendTo(lineBuf[sx], a, tr, tg, tb);
-        }
-      }
+      blendTextRow(y, x0, x1);
     } else {
       for (int i = 0; i < count; i++) {
         dst[i] = src[(v >> 16) * ART + (u >> 16)];
         u += ca;
         v += sa;
+      }
+    }
+    memcpy(fb + y * LCD_WIDTH + x0, dst, count * sizeof(uint16_t));
+  }
+}
+
+// Dibuja un frame 200x200 del video en bucle escalado al circulo 466x466
+static void renderVideoScaled(uint16_t *fb, const uint16_t *frame) {
+  int lastSy = -1;
+  for (int y = 0; y < LCD_HEIGHT; y++) {
+    int x0 = circleX0[y];
+    int x1 = circleX1[y];
+    if (x0 > x1) continue;
+    int sy = scaleMap[y];
+    if (sy != lastSy) {
+      memcpy(vidSrcRow, frame + sy * ART, ART * sizeof(uint16_t));
+      lastSy = sy;
+    }
+    uint16_t *dst = lineBuf + x0;
+    int count = x1 - x0 + 1;
+    if (y >= BAND_Y0 && y < BAND_Y1) {
+      for (int i = 0; i < count; i++) {
+        uint16_t px = vidSrcRow[scaleMap[x0 + i]];
+        dst[i] = (px >> 2) & 0x39E7;
+      }
+      blendTextRow(y, x0, x1);
+    } else {
+      for (int i = 0; i < count; i++) {
+        dst[i] = vidSrcRow[scaleMap[x0 + i]];
       }
     }
     memcpy(fb + y * LCD_WIDTH + x0, dst, count * sizeof(uint16_t));
@@ -300,11 +344,19 @@ static void drawTitleOverlay() {
   drawControls(BTN_MUSIC_Y, true);
 }
 
-// Dibuja la portada rotada en el buffer libre y lo envia al panel en paralelo.
+// Dibuja portada giratoria o frame de video en bucle en el buffer libre.
 static void renderMusicFrame() {
   gfx = (gfx == gfx0) ? gfx1 : gfx0;
   uint16_t *fb = gfx->getFramebuffer();
   if (!fb) return;
+
+  if (displayMode == 1 && vidBuf && vidLoadedFrames > 0) {
+    uint16_t f = vidCurFrame % vidLoadedFrames;
+    renderVideoScaled(fb, vidBuf + (size_t)f * ART * ART);
+    drawTitleOverlay();
+    submitFlush(gfx);
+    return;
+  }
 
   if (!hasArt || !artBuf) {
     gfx->fillScreen(RGB565_BLACK);
@@ -357,15 +409,14 @@ static const char *resetReasonStr() {
 static void usageDraw() {
   gfx->fillScreen(RGB565_BLACK);
 
-  // Estado de red + motivo de ultimo reinicio arriba en pequeno
+  // Estado de red + chip tactil arriba en pequeno
   gfx->setFont(u8g2_font_helvR12_tr);
   gfx->setTextSize(1);
   String netInfo = (WiFi.status() == WL_CONNECTED)
                    ? ("WiFi " + WiFi.localIP().toString())
                    : (wifiConfigured ? "WiFi..." : "USB");
-  netInfo += " | R:";
-  netInfo += resetReasonStr();
-  drawCentered(netInfo, 38, 0x632C, 280);
+  netInfo += gTouchAddr ? (" | TP:" + String(gTouchAddr, HEX)) : " | TP:--";
+  drawCentered(netInfo, 38, 0x632C, 290);
 
   gfx->setFont(u8g2_font_helvB18_tr);
   gfx->setTextSize(1);
@@ -533,11 +584,16 @@ static void sendCtrlCmd(uint8_t cmd) {
   Serial.write(cmd);
 }
 
+static bool i2cProbe(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission(true) == 0;
+}
+
 static bool cst820DisableSleep() {
   Wire.beginTransmission(TOUCH_ADDR_CST820);
   Wire.write(0xFE);  // CST820_REG_AUTO_SLP
   Wire.write(0x01);  // disable auto-sleep
-  return Wire.endTransmission() == 0;
+  return Wire.endTransmission(true) == 0;
 }
 
 static void initTouch() {
@@ -546,8 +602,72 @@ static void initTouch() {
   digitalWrite(TP_RESET, LOW);
   delay(20);
   digitalWrite(TP_RESET, HIGH);
-  delay(60);
-  cst820Inited = cst820DisableSleep();
+  delay(80);
+  if (i2cProbe(TOUCH_ADDR_CST820)) {
+    gTouchAddr = TOUCH_ADDR_CST820;
+    cst820Inited = cst820DisableSleep();
+  } else if (i2cProbe(TOUCH_ADDR_CST9217)) {
+    gTouchAddr = TOUCH_ADDR_CST9217;
+  } else {
+    gTouchAddr = 0;  // CST820 puede estar dormido hasta el primer toque
+  }
+}
+
+static bool readTouchPoint(int &outX, int &outY) {
+  // Si no se detecto al arrancar, reintentar ambos al detectar actividad
+  if (gTouchAddr == 0) {
+    if (i2cProbe(TOUCH_ADDR_CST820)) {
+      gTouchAddr = TOUCH_ADDR_CST820;
+      cst820Inited = cst820DisableSleep();
+    } else if (i2cProbe(TOUCH_ADDR_CST9217)) {
+      gTouchAddr = TOUCH_ADDR_CST9217;
+    } else {
+      return false;
+    }
+  }
+
+  if (gTouchAddr == TOUCH_ADDR_CST820) {
+    uint8_t buf[6] = {0};
+    Wire.beginTransmission(TOUCH_ADDR_CST820);
+    Wire.write(0x01);
+    if (Wire.endTransmission(false) != 0) {
+      // Fallback con STOP si repeated-start falla
+      Wire.beginTransmission(TOUCH_ADDR_CST820);
+      Wire.write(0x01);
+      if (Wire.endTransmission(true) != 0) return false;
+    }
+    if (Wire.requestFrom((uint8_t)TOUCH_ADDR_CST820, (uint8_t)6, (uint8_t)true) != 6) return false;
+    for (int i = 0; i < 6; i++) buf[i] = Wire.read();
+    if (!cst820Inited) cst820Inited = cst820DisableSleep();
+    if ((buf[1] & 0x0F) == 0) return false;
+    outX = ((buf[2] & 0x0F) << 8) | buf[3];
+    outY = ((buf[4] & 0x0F) << 8) | buf[5];
+    return true;
+  }
+
+  if (gTouchAddr == TOUCH_ADDR_CST9217) {
+    uint8_t buf[7] = {0};
+    Wire.beginTransmission(TOUCH_ADDR_CST9217);
+    Wire.write(0xD0);
+    Wire.write(0x00);
+    if (Wire.endTransmission(false) != 0) return false;
+    if (Wire.requestFrom((uint8_t)TOUCH_ADDR_CST9217, (uint8_t)7, (uint8_t)true) != 7) return false;
+    for (int i = 0; i < 7; i++) buf[i] = Wire.read();
+    // ACK lectura CST9217 (0xD000 = 0xAB)
+    Wire.beginTransmission(TOUCH_ADDR_CST9217);
+    Wire.write(0xD0);
+    Wire.write(0x00);
+    Wire.write(0xAB);
+    Wire.endTransmission(true);
+    if ((buf[0] & 0x0F) != 0x06) return false;
+    int rx = ((int)buf[1] << 4) | (buf[3] >> 4);
+    int ry = ((int)buf[2] << 4) | (buf[3] & 0x0F);
+    // Panel original Waveshare montado girado 180 grados
+    outX = LCD_WIDTH - 1 - rx;
+    outY = LCD_HEIGHT - 1 - ry;
+    return true;
+  }
+  return false;
 }
 
 static void pollTouch() {
@@ -555,34 +675,14 @@ static void pollTouch() {
   static uint32_t lastTapMs = 0;
   static bool wasPressed = false;
   uint32_t now = millis();
-  if (now - lastPoll < 40) return;
+  if (now - lastPoll < 35) return;
   lastPoll = now;
 
-  uint8_t buf[6] = {0};
-  Wire.beginTransmission(TOUCH_ADDR_CST820);
-  Wire.write(0x01);  // CST820_REG_GESTURE
-  // CST820 requiere repeated-start (endTransmission(false)), igual que i2c_master_transmit_receive en esp32test
-  if (Wire.endTransmission(false) != 0) {
-    wasPressed = false;
-    return;
-  }
-  if (Wire.requestFrom((uint8_t)TOUCH_ADDR_CST820, (uint8_t)6, (uint8_t)true) != 6) {
-    wasPressed = false;
-    return;
-  }
-  for (int i = 0; i < 6; i++) buf[i] = Wire.read();
-
-  if (!cst820Inited) {
-    cst820Inited = cst820DisableSleep();
-  }
-
-  uint8_t fingers = buf[1];
-  bool pressed = (fingers > 0);
+  int x = 0, y = 0;
+  bool pressed = readTouchPoint(x, y);
   if (pressed && !wasPressed && (now - lastTapMs >= 260)) {
-    int x = ((buf[2] & 0x0F) << 8) | buf[3];
-    int y = ((buf[4] & 0x0F) << 8) | buf[5];
-    if (x >= LCD_WIDTH) x = LCD_WIDTH - 1;
-    if (y >= LCD_HEIGHT) y = LCD_HEIGHT - 1;
+    x = constrain(x, 0, LCD_WIDTH - 1);
+    y = constrain(y, 0, LCD_HEIGHT - 1);
 
     lastTapX = x;
     lastTapY = y;
@@ -652,6 +752,56 @@ static void handleStream(Stream *link) {
       uint8_t d;
       while (rem-- && readN(link, &d, 1)) {}
     }
+  } else if (type == 10 && len == 4) {
+    // Iniciar carga de video en bucle: uint16 totalFrames, uint16 fps
+    uint8_t vh[4];
+    if (!readN(link, vh, 4)) return;
+    uint16_t cnt = vh[0] | (vh[1] << 8);
+    uint16_t fps = vh[2] | (vh[3] << 8);
+    if (cnt > MAX_VID_FRAMES) cnt = MAX_VID_FRAMES;
+    if (fps < 1) fps = 10;
+    if (fps > 30) fps = 30;
+    waitFlush();
+    if (vidBuf) { free(vidBuf); vidBuf = nullptr; }
+    vidTotalFrames = 0;
+    vidLoadedFrames = 0;
+    vidCurFrame = 0;
+    vidFps = fps;
+    if (cnt > 0) {
+      vidBuf = (uint16_t *)ps_malloc((size_t)cnt * ART * ART * sizeof(uint16_t));
+      if (vidBuf) vidTotalFrames = cnt;
+    }
+    link->write(0x06);
+  } else if (type == 11 && len >= 6) {
+    // Franja de frame de video: uint16 frameIdx, uint16 y, uint16 h, pixeles RGB565
+    uint8_t sh[6];
+    if (!readN(link, sh, 6)) return;
+    uint16_t fi = sh[0] | (sh[1] << 8);
+    uint16_t sy = sh[2] | (sh[3] << 8);
+    uint16_t shh = sh[4] | (sh[5] << 8);
+    if (vidBuf && fi < vidTotalFrames && sy + shh <= ART && len == 6 + (uint32_t)ART * shh * 2) {
+      uint16_t *dst = vidBuf + (size_t)fi * ART * ART + (size_t)sy * ART;
+      if (!readN(link, (uint8_t *)dst, (size_t)ART * shh * 2)) return;
+      if (sy + shh >= ART && fi + 1 > vidLoadedFrames) {
+        vidLoadedFrames = fi + 1;
+      }
+      link->write(0x06);
+    } else {
+      uint32_t rem = len - 6;
+      uint8_t d;
+      while (rem-- && readN(link, &d, 1)) {}
+    }
+  } else if (type == 12 && len == 1) {
+    uint8_t mode;
+    if (!readN(link, &mode, 1)) return;
+    displayMode = (mode != 0) ? 1 : 0;
+    vidCurFrame = 0;
+    lastVidMs = millis();
+    waitFlush();
+    gfx0->fillScreen(RGB565_BLACK);
+    gfx1->fillScreen(RGB565_BLACK);
+    if (playing) renderMusicFrame();
+    link->write(0x06);
   } else if (type == 4 && len < 1024) {
     static char u[1025];
     if (!readN(link, (uint8_t *)u, len)) return;
@@ -672,6 +822,7 @@ static void handleStream(Stream *link) {
         gfx0->fillScreen(RGB565_BLACK);
         gfx1->fillScreen(RGB565_BLACK);
         lastRotMs = millis();
+        lastVidMs = millis();
         renderMusicFrame();
       }
     }
@@ -729,6 +880,9 @@ void setup() {
 
   artBuf = (uint16_t *)heap_caps_malloc((size_t)ART * ART * sizeof(uint16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (!artBuf) artBuf = (uint16_t *)ps_malloc((size_t)ART * ART * sizeof(uint16_t));
+  for (int i = 0; i < LCD_WIDTH; i++) {
+    scaleMap[i] = (uint8_t)((i * ART) / LCD_WIDTH);
+  }
   for (int y = 0; y < LCD_HEIGHT; y++) {
     int dy = y - CENTER;
     int r2 = RADIUS * RADIUS - dy * dy;
@@ -794,15 +948,24 @@ void loop() {
     usageScreen();
   }
 
-  if (playing && hasArt) {
+  if (playing) {
     uint32_t now = millis();
-    uint32_t dt = now - lastRotMs;
-    if (dt > 0) {
-      if (dt > 200) dt = 200;
-      lastRotMs = now;
-      angleDeg += dt * 0.018f;
-      if (angleDeg >= 360.0f) angleDeg -= 360.0f;
-      renderMusicFrame();
+    if (displayMode == 1 && vidBuf && vidLoadedFrames > 0) {
+      uint32_t period = 1000 / max((uint16_t)1, vidFps);
+      if (now - lastVidMs >= period) {
+        lastVidMs = now;
+        vidCurFrame = (vidCurFrame + 1) % vidLoadedFrames;
+        renderMusicFrame();
+      }
+    } else if (hasArt) {
+      uint32_t dt = now - lastRotMs;
+      if (dt > 0) {
+        if (dt > 200) dt = 200;
+        lastRotMs = now;
+        angleDeg += dt * 0.018f;
+        if (angleDeg >= 360.0f) angleDeg -= 360.0f;
+        renderMusicFrame();
+      }
     }
   }
   delay(1);

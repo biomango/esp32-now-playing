@@ -3,3 +3,4 @@ pillow
 numpy
 winsdk
 pystray
+opencv-python-headless
