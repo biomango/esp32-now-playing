@@ -79,11 +79,15 @@ CMD_SWIPE_USAGE = 0x16
 CMD_SWIPE_MUSIC = 0x17
 CMD_SWIPE_WEATHER = 0x18
 CMD_SWIPE_STOCK = 0x19
+CMD_STOCK_PREV = 0x1A
+CMD_STOCK_NEXT = 0x1B
+CMD_SWIPE_STOCK_LAST = 0x1C
 SWIPE_CMD_TO_PAGE = {
     CMD_SWIPE_USAGE: "usage",
     CMD_SWIPE_MUSIC: "music",
     CMD_SWIPE_WEATHER: "weather",
     CMD_SWIPE_STOCK: "stock",
+    CMD_SWIPE_STOCK_LAST: "stock",
 }
 ALL_TOUCH_CMDS = (
     CMD_PREV,
@@ -95,6 +99,9 @@ ALL_TOUCH_CMDS = (
     CMD_SWIPE_MUSIC,
     CMD_SWIPE_WEATHER,
     CMD_SWIPE_STOCK,
+    CMD_STOCK_PREV,
+    CMD_STOCK_NEXT,
+    CMD_SWIPE_STOCK_LAST,
 )
 
 VK_VOLUME_DOWN = 0xAE
@@ -1595,32 +1602,46 @@ def _fmt_stock_price(val: float | None, market: str) -> str:
 def render_stock_page(items: list[dict], page_idx: int, total_pages: int) -> bytes:
     canvas = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 255))
     badge_layer = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 0))
-    chart_layer = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 0))
     text_layer = Image.new("RGBA", (LCD_SIZE, LCD_SIZE), (0, 0, 0, 0))
 
     bd = ImageDraw.Draw(badge_layer)
-    chd = ImageDraw.Draw(chart_layer)
     td = ImageDraw.Draw(text_layer)
 
-    f_hdr = _load_font(20, bold=True)
-    f_sym = _load_font(23, bold=True)
-    f_mkt = _load_font(12, bold=True)
-    f_name = _load_font(16, bold=True)
-    f_price = _load_font(25, bold=True)
-    f_prev = _load_font(16, bold=True)
-    f_pct = _load_font(15, bold=True)
+    f_hdr = _load_font(21, bold=True)
+    f_sym = _load_font(28, bold=True)
+    f_mkt = _load_font(13, bold=True)
+    f_name = _load_font(19, bold=True)
+    f_price = _load_font(30, bold=True)
+    f_prev = _load_font(19, bold=True)
+    f_pct = _load_font(18, bold=True)
 
-    def draw_centered_in_box(layer_draw, box, text, font, fill):
+    def draw_y_top(x, target_top, text, font, fill, align="left") -> float:
+        if not text:
+            return 0.0
         bx0, by0, bx1, by1 = td.textbbox((0, 0), text, font=font)
-        tw = bx1 - bx0
-        th = by1 - by0
-        tx = box[0] + (box[2] - box[0] - tw) / 2 - bx0
-        ty = box[1] + (box[3] - box[1] - th) / 2 - by0
-        layer_draw.text((tx, ty), text, fill=fill, font=font)
+        dx = (x - bx1) if align == "right" else (x - bx0)
+        td.text((dx, target_top - by0), text, fill=fill, font=font)
+        return float(bx1 - bx0)
+
+    def draw_y_mid(x, y_top, y_bot, text, font, fill, align="left"):
+        if not text:
+            return
+        bx0, by0, bx1, by1 = td.textbbox((0, 0), text, font=font)
+        dx = (x - bx1) if align == "right" else (x - bx0)
+        ty = y_top + (y_bot - y_top - (by1 - by0)) / 2 - by0
+        td.text((dx, ty), text, fill=fill, font=font)
+
+    def draw_centered_in_box(box, text, font, fill):
+        if not text:
+            return
+        bx0, by0, bx1, by1 = td.textbbox((0, 0), text, font=font)
+        tx = box[0] + (box[2] - box[0] - (bx1 - bx0)) / 2 - bx0
+        ty = box[1] + (box[3] - box[1] - (by1 - by0)) / 2 - by0
+        td.text((tx, ty), text, fill=fill, font=font)
 
     hdr = "自選行情" if total_pages <= 1 else f"自選行情  ·  {page_idx + 1}/{total_pages}"
     hw = td.textlength(hdr, font=f_hdr)
-    td.text(((LCD_SIZE - hw) / 2, 35), hdr, fill=(220, 232, 248, 255), font=f_hdr)
+    td.text(((LCD_SIZE - hw) / 2, 34), hdr, fill=(224, 236, 250, 255), font=f_hdr)
 
     mkt_meta = {
         "tw": ("台", (29, 78, 216, 255)),
@@ -1630,86 +1651,53 @@ def render_stock_page(items: list[dict], page_idx: int, total_pages: int) -> byt
 
     for idx, q in enumerate(items[:STOCKS_PER_PAGE]):
         x0, x1 = 70, 396
-        y0 = 76 + idx * 68
+        y0 = 76 + idx * 70
 
         if idx > 0:
-            bd.line((74, y0 - 2, 392, y0 - 2), fill=(44, 50, 62, 255), width=1)
+            bd.line((74, y0 - 4, 392, y0 - 4), fill=(48, 54, 66, 255), width=1)
 
-        # Left column: large ticker + market badge + large Chinese/short name
-        lx = x0
-        sym_txt = _fit_ttf(td, str(q.get("sym", "")), f_sym, 78)
-        td.text((lx, y0 + 3), sym_txt, fill=(255, 255, 255, 255), font=f_sym)
-        sym_w = td.textlength(sym_txt, font=f_sym)
+        # Top row: huge symbol + market tag (left) and huge current price (right)
+        sym_txt = _fit_ttf(td, str(q.get("sym", "")), f_sym, 112)
+        sym_w = draw_y_top(x0, y0 + 1, sym_txt, f_sym, (255, 255, 255, 255), align="left")
         tag_lbl, tag_col = mkt_meta.get(q.get("market", "us"), ("美", (15, 118, 110, 255)))
-        tag_x = lx + sym_w + 5
-        if tag_x + 18 <= 168:
-            bd.rounded_rectangle((tag_x, y0 + 7, tag_x + 18, y0 + 25), radius=4, fill=tag_col)
-            draw_centered_in_box(td, (tag_x, y0 + 7, tag_x + 18, y0 + 25), tag_lbl, f_mkt, (255, 255, 255, 255))
+        tag_x = x0 + sym_w + 6
+        if tag_x + 20 <= 208:
+            bd.rounded_rectangle((tag_x, y0 + 5, tag_x + 20, y0 + 25), radius=4, fill=tag_col)
+            draw_centered_in_box((tag_x, y0 + 5, tag_x + 20, y0 + 25), tag_lbl, f_mkt, (255, 255, 255, 255))
 
-        name_txt = _fit_ttf(td, str(q.get("name", "")), f_name, 94)
-        td.text((lx, y0 + 36), name_txt, fill=(205, 224, 255, 255), font=f_name)
+        price_val = q.get("price")
+        prefix = "$" if q.get("currency") == "USD" and price_val is not None else ""
+        price_txt = _fit_ttf(td, f"{prefix}{_fmt_stock_price(price_val, q.get('market', 'us'))}", f_price, 174)
+        draw_y_top(x1, y0, price_txt, f_price, (255, 255, 255, 255), align="right")
 
-        # Taiwan convention: red up, green down
+        # Bottom row: Chinese/short name (left), yesterday close + red/green % pill (right)
+        by_top, by_bot = y0 + 36, y0 + 63
+        name_txt = _fit_ttf(td, str(q.get("name", "")), f_name, 96)
+        draw_y_mid(x0, by_top, by_bot, name_txt, f_name, (210, 228, 255, 255), align="left")
+
         pct = q.get("pct")
         if pct is None:
-            line_col = (148, 163, 184, 255)
             pill_col = (75, 85, 99, 255)
             pct_str = "--"
         elif pct >= 0:
-            line_col = (255, 82, 82, 255)
             pill_col = (209, 38, 56, 255)
             pct_str = f"+{pct:.2f}%"
         else:
-            line_col = (38, 232, 126, 255)
             pill_col = (17, 139, 73, 255)
             pct_str = f"{pct:.2f}%"
 
-        # Center column: mini sparkline + dashed previous-close baseline
-        pts = q.get("pts") or []
+        pill_w = 90
+        px0, px1 = x1 - pill_w, x1
+        bd.rounded_rectangle((px0, by_top, px1, by_bot), radius=8, fill=pill_col)
+        pct_fit = _fit_ttf(td, pct_str, f_pct, pill_w - 8)
+        draw_centered_in_box((px0, by_top, px1, by_bot), pct_fit, f_pct, (255, 255, 255, 255))
+
         prev_val = q.get("prev")
-        if len(pts) >= 2:
-            sx, sy, sw, sh = 170, y0 + 18, 42, 28
-            all_vals = list(pts)
-            if isinstance(prev_val, (int, float)):
-                all_vals.append(float(prev_val))
-            mn, mx = min(all_vals), max(all_vals)
-            sp = max(1e-6, mx - mn)
-
-            if isinstance(prev_val, (int, float)):
-                ry = sy + sh - ((float(prev_val) - mn) / sp) * (sh - 6) - 3
-                for dx in range(0, sw, 7):
-                    chd.line((sx + dx, ry, min(sx + sw, sx + dx + 4), ry), fill=(255, 255, 255, 95), width=1)
-
-            coords = [
-                (
-                    sx + (i / (len(pts) - 1)) * sw,
-                    sy + sh - ((float(v) - mn) / sp) * (sh - 6) - 3,
-                )
-                for i, v in enumerate(pts)
-            ]
-            chd.line(coords, fill=line_col, width=3, joint="curve")
-
-        # Right column: large current price (top) + yesterday price & % pill (bottom)
-        rx = x1
-        price_val = q.get("price")
-        prefix = "$" if q.get("currency") == "USD" and price_val is not None else ""
-        price_txt = _fit_ttf(td, f"{prefix}{_fmt_stock_price(price_val, q.get('market', 'us'))}", f_price, 176)
-        pw_txt = td.textlength(price_txt, font=f_price)
-        td.text((rx - pw_txt, y0 + 2), price_txt, fill=(255, 255, 255, 255), font=f_price)
-
-        pill_w = 78
-        px0, py0, px1, py1 = rx - pill_w, y0 + 35, rx, y0 + 59
-        bd.rounded_rectangle((px0, py0, px1, py1), radius=7, fill=pill_col)
-        pct_fit = _fit_ttf(td, pct_str, f_pct, pill_w - 6)
-        draw_centered_in_box(td, (px0, py0, px1, py1), pct_fit, f_pct, (255, 255, 255, 255))
-
         prev_str = _fmt_stock_price(prev_val, q.get("market", "us"))
-        prev_txt = _fit_ttf(td, f"昨 {prev_str}", f_prev, 94)
-        prev_w = td.textlength(prev_txt, font=f_prev)
-        td.text((px0 - 6 - prev_w, y0 + 37), prev_txt, fill=(220, 234, 255, 255), font=f_prev)
+        prev_txt = _fit_ttf(td, f"昨 {prev_str}", f_prev, 126)
+        draw_y_mid(px0 - 7, by_top, by_bot, prev_txt, f_prev, (226, 238, 255, 255), align="right")
 
     canvas = Image.alpha_composite(canvas, badge_layer)
-    canvas = Image.alpha_composite(canvas, chart_layer)
     canvas = Image.alpha_composite(canvas, text_layer)
 
     rgb = canvas.convert("RGB")
@@ -1727,8 +1715,8 @@ def render_stock_pages(quotes: list[dict]) -> list[bytes]:
     return [render_stock_page(chunk, i, total) for i, chunk in enumerate(chunks)]
 
 
-def send_stock(link, rgb565: bytes) -> bool:
-    strip = 16
+def send_stock(link, rgb565: bytes, sub_idx: int = 0, total_pages: int = 1) -> bool:
+    strip = 24
     row_bytes = LCD_SIZE * 2
     for y in range(0, LCD_SIZE, strip):
         if _stop_event.is_set():
@@ -1737,7 +1725,9 @@ def send_stock(link, rgb565: bytes) -> bool:
         chunk = rgb565[y * row_bytes : (y + h) * row_bytes]
         if not send_packet(link, 16, struct.pack("<HH", y, h) + chunk):
             return False
-    return True
+    si = max(0, min(255, int(sub_idx)))
+    tp = max(1, min(255, int(total_pages)))
+    return send_packet(link, 18, bytes([si, tp]))
 
 
 async def handle_cmd(cmd: int, mgr):
@@ -1965,7 +1955,7 @@ async def run_session(link, mgr):
         and _cached_stock_key == init_stocks_key
         and (time.time() - _cached_stock_ts) < STOCK_EVERY
     ):
-        await asyncio.to_thread(send_stock, link, _cached_stock_pages[0])
+        await asyncio.to_thread(send_stock, link, _cached_stock_pages[0], 0, len(_cached_stock_pages))
         last_sent_stock_sub = 0
         next_stock = _cached_stock_ts + STOCK_EVERY
     else:
@@ -1993,8 +1983,9 @@ async def run_session(link, mgr):
                 p0 = _fmt_stock_price(q0.get("price"), q0.get("market", "us"))
                 pct0 = q0.get("pct")
                 pct_s = f" {pct0:+.2f}%" if pct0 is not None else ""
+                pg_s = f" [{stock_sub_idx + 1}/{len(_cached_stock_pages)}]" if len(_cached_stock_pages) > 1 else ""
                 set_status(
-                    f"Connected ({link.label}) - {q0['sym']} {p0}{pct_s} ({len(qs)}檔)",
+                    f"Connected ({link.label}) - {q0['sym']} {p0}{pct_s} ({len(qs)}檔{pg_s})",
                     connected=True,
                 )
             else:
@@ -2020,16 +2011,43 @@ async def run_session(link, mgr):
                             _tray_icon.update_menu()
                         except Exception:
                             pass
-                scheduler.apply_swipe(swiped, time.monotonic(), cur_sec)
+                mono_swipe = time.monotonic()
+                scheduler.apply_swipe(swiped, mono_swipe, cur_sec)
                 last_sent_page = swiped
                 if swiped == "stock":
-                    stock_sub_idx = 0
-                    next_stock_sub_at = time.monotonic() + normalize_carousel_interval(cur_sec)
-                    if _cached_stock_pages and last_sent_stock_sub != 0:
-                        await asyncio.to_thread(send_stock, link, _cached_stock_pages[0])
-                        last_sent_stock_sub = 0
+                    total_p = len(_cached_stock_pages)
+                    want_idx = (total_p - 1) if (cmd == CMD_SWIPE_STOCK_LAST and total_p > 0) else 0
+                    stock_sub_idx = want_idx
+                    next_stock_sub_at = mono_swipe + normalize_carousel_interval(cur_sec)
+                    if _cached_stock_pages:
+                        if last_sent_stock_sub != want_idx:
+                            await asyncio.to_thread(
+                                send_stock, link, _cached_stock_pages[want_idx], want_idx, total_p
+                            )
+                            last_sent_stock_sub = want_idx
+                        else:
+                            send_packet(link, 18, bytes([want_idx, total_p]))
                 _refresh_status(swiped)
                 log.info("Touch swipe -> page '%s'", swiped)
+            elif cmd in (CMD_STOCK_PREV, CMD_STOCK_NEXT):
+                if _cached_stock_pages:
+                    total_p = len(_cached_stock_pages)
+                    if cmd == CMD_STOCK_NEXT and stock_sub_idx + 1 < total_p:
+                        stock_sub_idx += 1
+                    elif cmd == CMD_STOCK_PREV and stock_sub_idx > 0:
+                        stock_sub_idx -= 1
+                    await asyncio.to_thread(
+                        send_stock, link, _cached_stock_pages[stock_sub_idx], stock_sub_idx, total_p
+                    )
+                    last_sent_stock_sub = stock_sub_idx
+                with _state_lock:
+                    cur_sec = _carousel_interval
+                mono_swipe = time.monotonic()
+                scheduler.apply_swipe("stock", mono_swipe, cur_sec)
+                next_stock_sub_at = mono_swipe + normalize_carousel_interval(cur_sec)
+                last_sent_page = "stock"
+                _refresh_status("stock")
+                log.info("Touch stock subpage -> %d/%d", stock_sub_idx + 1, max(1, len(_cached_stock_pages)))
             else:
                 await handle_cmd(cmd, mgr)
 
@@ -2126,7 +2144,7 @@ async def run_session(link, mgr):
             next_stock = _cached_stock_ts + STOCK_EVERY
             if stock_sub_idx >= len(pages):
                 stock_sub_idx = 0
-            await asyncio.to_thread(send_stock, link, pages[stock_sub_idx])
+            await asyncio.to_thread(send_stock, link, pages[stock_sub_idx], stock_sub_idx, len(pages))
             last_sent_stock_sub = stock_sub_idx
             log.info("Stocks updated: %d symbols (%d pages)", len(quotes), len(pages))
             if last_sent_page == "stock":
@@ -2187,26 +2205,33 @@ async def run_session(link, mgr):
 
         mono_now = time.monotonic()
         sub_step = normalize_carousel_interval(cur_carousel_sec)
-        if last_sent_page == "stock" and not do_page_recalc and len(_cached_stock_pages) > 1 and mono_now >= next_stock_sub_at:
+        if last_sent_page == "stock" and not do_page_recalc and len(_cached_stock_pages) > 1:
             multi_carousel = (
                 cur_switch_mode == "auto"
                 and cur_carousel_on
                 and len(compute_available_pages(cur_carousel_pages, is_playing)) > 1
             )
-            if multi_carousel:
-                if stock_sub_idx + 1 < len(_cached_stock_pages):
-                    stock_sub_idx += 1
-                    await asyncio.to_thread(send_stock, link, _cached_stock_pages[stock_sub_idx])
+            if mono_now >= next_stock_sub_at:
+                if multi_carousel:
+                    if stock_sub_idx + 1 < len(_cached_stock_pages):
+                        stock_sub_idx += 1
+                        await asyncio.to_thread(
+                            send_stock, link, _cached_stock_pages[stock_sub_idx], stock_sub_idx, len(_cached_stock_pages)
+                        )
+                        last_sent_stock_sub = stock_sub_idx
+                        next_stock_sub_at = mono_now + sub_step
+                        scheduler.next_switch = next_stock_sub_at
+                    else:
+                        scheduler.next_switch = min(scheduler.next_switch, mono_now)
+                else:
+                    stock_sub_idx = (stock_sub_idx + 1) % len(_cached_stock_pages)
+                    await asyncio.to_thread(
+                        send_stock, link, _cached_stock_pages[stock_sub_idx], stock_sub_idx, len(_cached_stock_pages)
+                    )
                     last_sent_stock_sub = stock_sub_idx
                     next_stock_sub_at = mono_now + sub_step
-                    scheduler.next_switch = next_stock_sub_at
-                else:
-                    scheduler.next_switch = min(scheduler.next_switch, mono_now)
-            else:
-                stock_sub_idx = (stock_sub_idx + 1) % len(_cached_stock_pages)
-                await asyncio.to_thread(send_stock, link, _cached_stock_pages[stock_sub_idx])
-                last_sent_stock_sub = stock_sub_idx
-                next_stock_sub_at = mono_now + sub_step
+            elif multi_carousel and stock_sub_idx + 1 < len(_cached_stock_pages):
+                scheduler.next_switch = max(scheduler.next_switch, next_stock_sub_at)
 
         target_page = scheduler.step(
             mono_now,
@@ -2222,9 +2247,14 @@ async def run_session(link, mgr):
             if target_page == "stock":
                 stock_sub_idx = 0
                 next_stock_sub_at = mono_now + sub_step
-                if _cached_stock_pages and last_sent_stock_sub != 0:
-                    await asyncio.to_thread(send_stock, link, _cached_stock_pages[0])
-                    last_sent_stock_sub = 0
+                if _cached_stock_pages:
+                    if last_sent_stock_sub != 0:
+                        await asyncio.to_thread(
+                            send_stock, link, _cached_stock_pages[0], 0, len(_cached_stock_pages)
+                        )
+                        last_sent_stock_sub = 0
+                    else:
+                        send_packet(link, 18, bytes([0, len(_cached_stock_pages)]))
             send_packet(link, 13, bytes([PAGE_KEY_TO_ID[target_page]]))
             last_sent_page = target_page
             _refresh_status(target_page)

@@ -77,10 +77,13 @@
 #define CMD_NEXT          0x13
 #define CMD_VOLDN         0x14
 #define CMD_VOLUP         0x15
-#define CMD_SWIPE_USAGE   0x16
-#define CMD_SWIPE_MUSIC   0x17
-#define CMD_SWIPE_WEATHER 0x18
-#define CMD_SWIPE_STOCK   0x19
+#define CMD_SWIPE_USAGE      0x16
+#define CMD_SWIPE_MUSIC      0x17
+#define CMD_SWIPE_WEATHER    0x18
+#define CMD_SWIPE_STOCK      0x19
+#define CMD_STOCK_PREV       0x1A
+#define CMD_STOCK_NEXT       0x1B
+#define CMD_SWIPE_STOCK_LAST 0x1C
 
 #define TCP_PORT 5678
 #define UDP_PORT 5679
@@ -127,6 +130,8 @@ static uint16_t *weatherBuf = nullptr;
 static bool hasWeather = false;
 static uint16_t *stockBuf = nullptr;
 static bool hasStock = false;
+static uint8_t stockSubIdx = 0;
+static uint8_t stockSubTotal = 1;
 static uint8_t textAlpha[(TEXT_W * TEXT_H) / 2];
 static bool hasTextImg = false;
 static uint16_t lineBuf[LCD_WIDTH];
@@ -361,20 +366,11 @@ static void drawBatteryBadge() {
   int batW = 26;                // cuerpo 24px + borne 2px
   int innerW = boltW + batW + 5 + (int)tw;
 
-  bool useShadow = (activePage == PAGE_MUSIC || activePage == PAGE_WEATHER || activePage == PAGE_STOCK);
-  uint16_t outlineCol, boltCol, fillCol, txtCol;
-
-  if (activePage == PAGE_MUSIC || activePage == PAGE_WEATHER || activePage == PAGE_STOCK) {
-    outlineCol = RGB565_WHITE;
-    boltCol = RGB565_WHITE;
-    fillCol = batChg ? RGB565_WHITE : (batPct > 50 ? RGB565_WHITE : (batPct > 20 ? 0xFE60 : 0xFA8A));
-    txtCol = (!batChg && batPct >= 0 && batPct <= 20) ? 0xFA8A : RGB565_WHITE;
-  } else {
-    outlineCol = batChg ? RGB565_WHITE : 0x9CF3;
-    boltCol = RGB565_WHITE;
-    fillCol = batChg ? RGB565_WHITE : (batPct > 50 ? 0x07E0 : (batPct > 20 ? 0xFFE0 : 0xF800));
-    txtCol = batChg ? RGB565_WHITE : ((batPct >= 0 && batPct <= 20) ? 0xF800 : 0xEF7D);
-  }
+  bool useShadow = (activePage == PAGE_MUSIC || activePage == PAGE_WEATHER);
+  uint16_t outlineCol = RGB565_WHITE;
+  uint16_t boltCol = RGB565_WHITE;
+  uint16_t fillCol = RGB565_WHITE;
+  uint16_t txtCol = RGB565_WHITE;
 
   int cx = CENTER - innerW / 2;
   if (batChg) {
@@ -874,10 +870,34 @@ static void pollTouch() {
     if (abs(dx) >= 70 && abs(dx) * 2 > abs(dy) * 3 && dt < 900) {
       int dir = (dx < 0) ? 1 : -1;  // deslizar izquierda = siguiente, derecha = anterior
       pageExplicit = true;
-      activePage = stepPage(activePage, dir);
       activeBtn = 0;
-      sendCtrlCmd(swipeCmdForPage(activePage));
-      renderActivePage();
+      if (activePage == PAGE_STOCK && stockSubTotal > 1) {
+        if (dir > 0 && stockSubIdx + 1 < stockSubTotal) {
+          stockSubIdx++;
+          sendCtrlCmd(CMD_STOCK_NEXT);
+        } else if (dir < 0 && stockSubIdx > 0) {
+          stockSubIdx--;
+          sendCtrlCmd(CMD_STOCK_PREV);
+        } else {
+          activePage = stepPage(activePage, dir);
+          sendCtrlCmd(swipeCmdForPage(activePage));
+          renderActivePage();
+        }
+      } else {
+        activePage = stepPage(activePage, dir);
+        if (activePage == PAGE_STOCK) {
+          if (dir < 0 && stockSubTotal > 1) {
+            stockSubIdx = stockSubTotal - 1;
+            sendCtrlCmd(CMD_SWIPE_STOCK_LAST);
+          } else {
+            stockSubIdx = 0;
+            sendCtrlCmd(CMD_SWIPE_STOCK);
+          }
+        } else {
+          sendCtrlCmd(swipeCmdForPage(activePage));
+        }
+        renderActivePage();
+      }
     } else if (abs(dx) < 45 && abs(dy) < 45 && dt < 1000) {
       if (tY0 >= 356) {
         uint8_t btn;
@@ -1138,6 +1158,12 @@ static void handleStream(Stream *link) {
         if (activePage == PAGE_USAGE) usageScreen();
       }
     }
+  } else if (type == 18 && len == 2) {
+    uint8_t sp[2];
+    if (!readN(link, sp, 2)) return;
+    stockSubTotal = (sp[1] < 1) ? 1 : (sp[1] > 5 ? 5 : sp[1]);
+    stockSubIdx = (sp[0] < stockSubTotal) ? sp[0] : (stockSubTotal - 1);
+    link->write(0x06);
   } else {
     uint8_t d;
     while (len-- && readN(link, &d, 1)) {}
