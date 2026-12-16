@@ -48,14 +48,14 @@
 #define ART_CENTER 100
 #define CENTER 233
 #define RADIUS 231
-#define BAND_Y0 248
-#define BAND_Y1 430
+#define BAND_Y0 290
+#define BAND_Y1 466
 
 // Banner de texto anti-aliased (enviado por PC como 4-bit alpha, 380x74 = 14 KB)
 #define TEXT_W 380
 #define TEXT_H 74
 #define TEXT_X0 ((LCD_WIDTH - TEXT_W) / 2)
-#define TEXT_Y0 260
+#define TEXT_Y0 296
 #define TEXT_SPLIT 42  // filas 0..41 titulo (blanco), 42..73 artista (plata)
 
 // Botones tactiles de control de reproduccion y volumen
@@ -64,7 +64,7 @@
 #define BTN_PLAY_X  233
 #define BTN_NEXT_X  308
 #define BTN_VOLUP_X 374
-#define BTN_MUSIC_Y 382
+#define BTN_MUSIC_Y 402
 #define BTN_IDLE_Y  402
 
 #define PAGE_USAGE   0
@@ -362,14 +362,14 @@ static void drawBatteryBadge() {
 
   if (activePage == PAGE_MUSIC || activePage == PAGE_WEATHER) {
     outlineCol = RGB565_WHITE;
-    boltCol = 0xFFE0;
-    fillCol = batChg ? 0x9FF3 : (batPct > 50 ? RGB565_WHITE : (batPct > 20 ? 0xFE60 : 0xFA8A));
-    txtCol = (batPct >= 0 && batPct <= 20) ? 0xFA8A : RGB565_WHITE;
+    boltCol = RGB565_WHITE;
+    fillCol = batChg ? RGB565_WHITE : (batPct > 50 ? RGB565_WHITE : (batPct > 20 ? 0xFE60 : 0xFA8A));
+    txtCol = (!batChg && batPct >= 0 && batPct <= 20) ? 0xFA8A : RGB565_WHITE;
   } else {
-    outlineCol = batChg ? 0x47F4 : 0x9CF3;
-    boltCol = 0xFFE0;
-    fillCol = (batChg || batPct > 50) ? 0x07E0 : (batPct > 20 ? 0xFFE0 : 0xF800);
-    txtCol = batChg ? 0x87F0 : ((batPct >= 0 && batPct <= 20) ? 0xF800 : 0xEF7D);
+    outlineCol = batChg ? RGB565_WHITE : 0x9CF3;
+    boltCol = RGB565_WHITE;
+    fillCol = batChg ? RGB565_WHITE : (batPct > 50 ? 0x07E0 : (batPct > 20 ? 0xFFE0 : 0xF800));
+    txtCol = batChg ? RGB565_WHITE : ((batPct >= 0 && batPct <= 20) ? 0xF800 : 0xEF7D);
   }
 
   int cx = CENTER - innerW / 2;
@@ -452,21 +452,21 @@ static void drawTitleOverlay() {
     gfx->setFont(u8g2_font_wqy16_t_gb2312);
     gfx->setTextSize(1);
     gfx->setTextColor(0x0000);
-    gfx->setCursor(titleX + 2, 295);
+    gfx->setCursor(titleX + 2, 331);
     gfx->print(fitTitle);
     gfx->setTextColor(RGB565_WHITE);
-    gfx->setCursor(titleX, 294);
+    gfx->setCursor(titleX, 330);
     gfx->print(fitTitle);
-    gfx->setCursor(titleX + 1, 294);
+    gfx->setCursor(titleX + 1, 330);
     gfx->print(fitTitle);
 
     gfx->setTextColor(0x0000);
-    gfx->setCursor(artistX + 2, 325);
+    gfx->setCursor(artistX + 2, 361);
     gfx->print(fitArtist);
     gfx->setTextColor(0xF7DF);
-    gfx->setCursor(artistX, 324);
+    gfx->setCursor(artistX, 360);
     gfx->print(fitArtist);
-    gfx->setCursor(artistX + 1, 324);
+    gfx->setCursor(artistX + 1, 360);
     gfx->print(fitArtist);
   }
   drawControls(BTN_MUSIC_Y, musicPlaying);
@@ -852,8 +852,7 @@ static void pollTouch() {
       sendCtrlCmd(swipeCmdForPage(activePage));
       renderActivePage();
     } else if (abs(dx) < 45 && abs(dy) < 45 && dt < 1000) {
-      int minY = (activePage == PAGE_MUSIC) ? 330 : 356;
-      if (tY0 >= minY) {
+      if (tY0 >= 356) {
         uint8_t btn;
         uint8_t cmd;
         uint32_t minGap;
