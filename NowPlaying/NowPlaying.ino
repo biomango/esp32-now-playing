@@ -21,6 +21,7 @@
 //   tipo 13: cambiar pantalla activa, 1 byte: 0 = AI Usage, 1 = Music, 2 = Weather
 //   tipo 14: franja de pantalla clima: uint16 y, uint16 h, LCD_WIDTH * h * 2 bytes RGB565 LE
 //   tipo 15: brillo de pantalla, 1 byte (12..255, se guarda en NVS)
+//   tipo 19: ahorro de energia, 6 bytes (mode, ecoBrightCap, dimSec u16 LE, offSec u16 LE)
 //
 // Protocolo ESP32 -> PC (1 byte):
 //   0x06: ACK
@@ -29,14 +30,15 @@
 //   0x13: Siguiente (Next)
 //   0x14: Bajar volumen (Vol-)
 //   0x15: Subir volumen (Vol+)
-//   0x16: Deslizar a AI Usage
-//   0x17: Deslizar a Music
-//   0x18: Deslizar a Weather
+//   0x16..0x1C: Deslizar pagina / paginacion de bolsa
+//   0x1D: Pantalla apagada por ahorro / PWR
+//   0x1E: Pantalla encendida
 #include <math.h>
 #include <Arduino_GFX_Library.h>
 #include <U8g2lib.h>  // solo se usan las fuentes u8g2_font_*
 #include <Wire.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <WiFiUdp.h>
 #include <Preferences.h>
 #define XPOWERS_CHIP_AXP2101
@@ -84,6 +86,8 @@
 #define CMD_STOCK_PREV       0x1A
 #define CMD_STOCK_NEXT       0x1B
 #define CMD_SWIPE_STOCK_LAST 0x1C
+#define CMD_SCREEN_OFF       0x1D
+#define CMD_SCREEN_ON        0x1E
 
 #define TCP_PORT 5678
 #define UDP_PORT 5679
@@ -164,6 +168,31 @@ static uint8_t activeBtn = 0;
 static uint32_t activeBtnUntil = 0;
 static uint8_t curBrightness = 180;
 static uint32_t brightSaveAt = 0;
+
+// Modo ahorro de energia (AXP2101 PWR + brillo/apagado + Wi-Fi modem sleep + CPU 80 MHz)
+static_assert(0x08 == (XPOWERS_AXP2101_PKEY_SHORT_IRQ >> 8), "AXP2101 PKEY_SHORT_IRQ bit mismatch");
+#define ECO_MODE_OFF  0
+#define ECO_MODE_AUTO 1
+#define ECO_MODE_ON   2
+#define PC_DISCONNECT_OFF_MS 30000UL
+
+static uint8_t ecoMode = ECO_MODE_AUTO;
+static uint8_t ecoBrightCap = 89;   // ~35% (12..255)
+static uint16_t ecoDimSec = 60;     // 0 = sin atenuacion previa
+static uint16_t ecoOffSec = 180;    // 0 = sin apagado por inactividad
+static bool lowBatForce = false;    // <=20% sin cargar -> true; cargando o >=25% -> false
+static bool ecoActive = false;
+static bool manualScreenOff = false;
+static bool disconnectScreenOff = false;
+static bool screenOff = false;
+static uint8_t dimStage = 0;        // 0 = normal, 1 = atenuado, 2 = apagado por inactividad
+static uint8_t appliedBrightness = 255;
+static uint32_t lastInteractMs = 0;
+static uint32_t lastPcRxMs = 0;
+static bool pcTimedOut = false;
+static uint32_t lastPwrPollMs = 0;
+static wifi_ps_type_t appliedWifiPs = WIFI_PS_NONE;
+static uint32_t appliedCpuMhz = 240;
 
 // Pipeline de flush asincrono en Core 0
 static SemaphoreHandle_t semFlushStart = nullptr;
@@ -683,6 +712,124 @@ static void renderActivePage() {
   }
 }
 
+static void sendCtrlCmd(uint8_t cmd);
+
+static void applyWifiPowerSave() {
+  if (!wifiConfigured || WiFi.getMode() == WIFI_OFF) return;
+  wifi_ps_type_t ps = WIFI_PS_NONE;
+  if (ecoActive || screenOff) {
+    ps = (pcTimedOut || !wifiClient.connected()) ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM;
+  }
+  if (ps != appliedWifiPs) {
+    WiFi.setSleep(ps);
+    appliedWifiPs = ps;
+  }
+}
+
+static void applyCpuFreq() {
+  uint32_t targetMhz = (screenOff || ecoActive) ? 80 : 240;
+  if (targetMhz != appliedCpuMhz) {
+    waitFlush();
+    setCpuFrequencyMhz(targetMhz);
+    appliedCpuMhz = targetMhz;
+  }
+}
+
+static void updatePowerState(bool force = false) {
+  uint32_t now = millis();
+  if (pmuOk && batPct >= 0) {
+    if (batChg || batPct >= 25) {
+      lowBatForce = false;
+    } else if (batPct <= 20) {
+      lowBatForce = true;
+    }
+  } else {
+    lowBatForce = false;
+  }
+
+  bool wantEco = (ecoMode == ECO_MODE_ON) || (ecoMode == ECO_MODE_AUTO && pmuOk && !batUsb) || lowBatForce;
+  if (wantEco && !ecoActive) {
+    lastInteractMs = now;
+  } else if (!wantEco && ecoActive) {
+    dimStage = 0;
+    disconnectScreenOff = false;
+  }
+  ecoActive = wantEco;
+
+  uint32_t sinceRx = (now > lastPcRxMs) ? (now - lastPcRxMs) : 0;
+  if (!pcTimedOut && sinceRx >= PC_DISCONNECT_OFF_MS) {
+    pcTimedOut = true;
+    if (ecoActive) disconnectScreenOff = true;
+  }
+  if (pcTimedOut && ecoActive && !disconnectScreenOff) {
+    uint32_t sinceTouch = (now > lastInteractMs) ? (now - lastInteractMs) : 0;
+    if (sinceTouch >= PC_DISCONNECT_OFF_MS) disconnectScreenOff = true;
+  }
+
+  uint32_t idle = (now > lastInteractMs) ? (now - lastInteractMs) : 0;
+  if (!ecoActive) {
+    dimStage = 0;
+  } else if (ecoOffSec > 0 && idle >= (uint32_t)ecoOffSec * 1000UL) {
+    dimStage = 2;
+  } else if (ecoDimSec > 0 && idle >= (uint32_t)ecoDimSec * 1000UL) {
+    dimStage = 1;
+  } else {
+    dimStage = 0;
+  }
+
+  bool wantOff = manualScreenOff || disconnectScreenOff || (dimStage >= 2);
+  uint8_t targetBr = 0;
+  if (!wantOff) {
+    uint8_t base = ecoActive ? min(curBrightness, ecoBrightCap) : curBrightness;
+    targetBr = (dimStage == 1) ? min((uint8_t)25, base) : base;
+    if (targetBr < 12) targetBr = 12;
+  }
+
+  bool prevOff = screenOff;
+  screenOff = wantOff;
+  if (screenOff && !prevOff) {
+    waitFlush();
+    panel->setBrightness(0);
+    appliedBrightness = 0;
+    sendCtrlCmd(CMD_SCREEN_OFF);
+  } else if (!screenOff && prevOff) {
+    waitFlush();
+    panel->setBrightness(targetBr);
+    appliedBrightness = targetBr;
+    applyCpuFreq();
+    renderActivePage();
+    sendCtrlCmd(CMD_SCREEN_ON);
+  } else if (force || targetBr != appliedBrightness) {
+    waitFlush();
+    panel->setBrightness(targetBr);
+    appliedBrightness = targetBr;
+  }
+
+  applyWifiPowerSave();
+  applyCpuFreq();
+}
+
+static void pollPowerKey() {
+  if (!pmuOk) return;
+  uint32_t now = millis();
+  if (now - lastPwrPollMs < 120) return;
+  lastPwrPollMs = now;
+  int st = pmu.readRegister(XPOWERS_AXP2101_INTSTS2);
+  if (st < 0) return;
+  bool shortPress = (st & 0x08) != 0;
+  if (st != 0) pmu.clearIrqStatus();
+  if (shortPress) {
+    if (screenOff) {
+      manualScreenOff = false;
+      disconnectScreenOff = false;
+      lastInteractMs = now;
+    } else {
+      manualScreenOff = true;
+    }
+    updatePowerState(true);
+  }
+}
+
 static void refreshBattery(bool force = false) {
   if (!pmuOk) return;
   uint32_t now = millis();
@@ -692,19 +839,28 @@ static void refreshBattery(bool force = false) {
   int newPct = pmu.isBatteryConnect() ? constrain(pmu.getBatteryPercent(), 0, 100) : -1;
   bool newChg = pmu.isCharging();
   bool newUsb = pmu.isVbusIn();
+  bool usbPluggedIn = (!force && !batUsb && newUsb);
   if (newPct != batPct || newChg != batChg || newUsb != batUsb) {
     batPct = newPct;
     batChg = newChg;
     batUsb = newUsb;
+    if (usbPluggedIn && ecoMode == ECO_MODE_AUTO) {
+      manualScreenOff = false;
+      disconnectScreenOff = false;
+      lastInteractMs = now;
+    }
     if (!force) {
-      if (activePage == PAGE_WEATHER) {
-        weatherScreen();
-      } else if (activePage == PAGE_STOCK) {
-        stockScreen();
-      } else if (activePage == PAGE_USAGE) {
-        usageScreen();
-      } else if (!musicPlaying || (!hasArt && !(displayMode == 1 && vidBuf && vidLoadedFrames > 0))) {
-        renderMusicFrame();
+      updatePowerState(false);
+      if (!screenOff) {
+        if (activePage == PAGE_WEATHER) {
+          weatherScreen();
+        } else if (activePage == PAGE_STOCK) {
+          stockScreen();
+        } else if (activePage == PAGE_USAGE) {
+          usageScreen();
+        } else if (!musicPlaying || ecoActive || (!hasArt && !(displayMode == 1 && vidBuf && vidLoadedFrames > 0))) {
+          renderMusicFrame();
+        }
       }
     }
   }
@@ -714,9 +870,11 @@ static void startWifi(const String &ssid, const String &pass) {
   if (ssid.length() == 0) return;
   wifiConfigured = true;
   WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);  // baja latencia para portadas y toques
+  WiFi.setSleep(WIFI_PS_NONE);
+  appliedWifiPs = WIFI_PS_NONE;
   WiFi.setAutoReconnect(true);
   WiFi.begin(ssid.c_str(), pass.c_str());
+  applyWifiPowerSave();
   Serial.printf("NowPlaying: WiFi connecting to %s\n", ssid.c_str());
 }
 
@@ -738,11 +896,12 @@ static void pollWifi() {
     tcpServer.setNoDelay(true);
     udp.begin(UDP_PORT);
     Serial.printf("NowPlaying: WiFi IP %s\n", WiFi.localIP().toString().c_str());
-    if (activePage == PAGE_USAGE) usageScreen();
+    applyWifiPowerSave();
+    if (activePage == PAGE_USAGE && !screenOff) usageScreen();
   } else if (!conn && wifiWasConnected) {
     wifiWasConnected = false;
     if (wifiClient) wifiClient.stop();
-    if (activePage == PAGE_USAGE) usageScreen();
+    if (activePage == PAGE_USAGE && !screenOff) usageScreen();
   }
   if (!conn) return;
 
@@ -751,9 +910,10 @@ static void pollWifi() {
     if (wifiClient) wifiClient.stop();
     wifiClient = tcpServer.available();
     wifiClient.setNoDelay(true);
+    applyWifiPowerSave();
   }
 
-  // Responder a descubrimiento UDP o emitir beacon cada 2 s si no hay cliente TCP
+  // Responder a descubrimiento UDP o emitir beacon si no hay cliente TCP
   int pkt = udp.parsePacket();
   if (pkt > 0) {
     char buf[32];
@@ -767,7 +927,8 @@ static void pollWifi() {
       }
     }
   }
-  if (!wifiClient.connected() && (millis() - lastBeaconMs >= 2000)) {
+  uint32_t beaconGap = (ecoActive || screenOff) ? 8000UL : 2000UL;
+  if (!wifiClient.connected() && (millis() - lastBeaconMs >= beaconGap)) {
     lastBeaconMs = millis();
     udp.beginPacket(IPAddress(255, 255, 255, 255), UDP_PORT);
     udp.printf("NOWPLAYING_ESP32:%d", TCP_PORT);
@@ -833,6 +994,7 @@ static void pollTouch() {
   static uint32_t lastPoll = 0;
   static uint32_t lastTapMs = 0;
   static bool wasPressed = false;
+  static bool swallowTouch = false;
   static uint8_t nackStreak = 0;
   static int16_t tX0 = 0, tY0 = 0, tXl = 0, tYl = 0;
   static uint32_t tStart = 0;
@@ -856,73 +1018,89 @@ static void pollTouch() {
   }
 
   if (pressed && !wasPressed) {
+    if (screenOff || dimStage > 0) {
+      swallowTouch = true;
+      manualScreenOff = false;
+      disconnectScreenOff = false;
+      lastInteractMs = now;
+      updatePowerState(true);
+    } else {
+      swallowTouch = false;
+      lastInteractMs = now;
+    }
     tX0 = tXl = constrain(x, 0, LCD_WIDTH - 1);
     tY0 = tYl = constrain(y, 0, LCD_HEIGHT - 1);
     tStart = now;
   } else if (pressed) {
+    lastInteractMs = now;
     tXl = constrain(x, 0, LCD_WIDTH - 1);
     tYl = constrain(y, 0, LCD_HEIGHT - 1);
   } else if (wasPressed) {
-    int dx = tXl - tX0;
-    int dy = tYl - tY0;
-    uint32_t dt = now - tStart;
+    lastInteractMs = now;
+    if (swallowTouch) {
+      swallowTouch = false;
+    } else {
+      int dx = tXl - tX0;
+      int dy = tYl - tY0;
+      uint32_t dt = now - tStart;
 
-    if (abs(dx) >= 70 && abs(dx) * 2 > abs(dy) * 3 && dt < 900) {
-      int dir = (dx < 0) ? 1 : -1;  // deslizar izquierda = siguiente, derecha = anterior
-      pageExplicit = true;
-      activeBtn = 0;
-      if (activePage == PAGE_STOCK && stockSubTotal > 1) {
-        if (dir > 0 && stockSubIdx + 1 < stockSubTotal) {
-          stockSubIdx++;
-          sendCtrlCmd(CMD_STOCK_NEXT);
-        } else if (dir < 0 && stockSubIdx > 0) {
-          stockSubIdx--;
-          sendCtrlCmd(CMD_STOCK_PREV);
-        } else {
-          activePage = stepPage(activePage, dir);
-          sendCtrlCmd(swipeCmdForPage(activePage));
-          renderActivePage();
-        }
-      } else {
-        activePage = stepPage(activePage, dir);
-        if (activePage == PAGE_STOCK) {
-          if (dir < 0 && stockSubTotal > 1) {
-            stockSubIdx = stockSubTotal - 1;
-            sendCtrlCmd(CMD_SWIPE_STOCK_LAST);
+      if (abs(dx) >= 70 && abs(dx) * 2 > abs(dy) * 3 && dt < 900) {
+        int dir = (dx < 0) ? 1 : -1;  // deslizar izquierda = siguiente, derecha = anterior
+        pageExplicit = true;
+        activeBtn = 0;
+        if (activePage == PAGE_STOCK && stockSubTotal > 1) {
+          if (dir > 0 && stockSubIdx + 1 < stockSubTotal) {
+            stockSubIdx++;
+            sendCtrlCmd(CMD_STOCK_NEXT);
+          } else if (dir < 0 && stockSubIdx > 0) {
+            stockSubIdx--;
+            sendCtrlCmd(CMD_STOCK_PREV);
           } else {
-            stockSubIdx = 0;
-            sendCtrlCmd(CMD_SWIPE_STOCK);
+            activePage = stepPage(activePage, dir);
+            sendCtrlCmd(swipeCmdForPage(activePage));
+            renderActivePage();
           }
         } else {
-          sendCtrlCmd(swipeCmdForPage(activePage));
+          activePage = stepPage(activePage, dir);
+          if (activePage == PAGE_STOCK) {
+            if (dir < 0 && stockSubTotal > 1) {
+              stockSubIdx = stockSubTotal - 1;
+              sendCtrlCmd(CMD_SWIPE_STOCK_LAST);
+            } else {
+              stockSubIdx = 0;
+              sendCtrlCmd(CMD_SWIPE_STOCK);
+            }
+          } else {
+            sendCtrlCmd(swipeCmdForPage(activePage));
+          }
+          renderActivePage();
         }
-        renderActivePage();
-      }
-    } else if (abs(dx) < 45 && abs(dy) < 45 && dt < 1000) {
-      if (tY0 >= 356) {
-        uint8_t btn;
-        uint8_t cmd;
-        uint32_t minGap;
-        if (tX0 < 124) {
-          btn = 4; cmd = CMD_VOLDN; minGap = 120;
-        } else if (tX0 < 194) {
-          btn = 1; cmd = CMD_PREV; minGap = 240;
-        } else if (tX0 <= 272) {
-          btn = 2; cmd = CMD_PLAY; minGap = 240;
-        } else if (tX0 <= 342) {
-          btn = 3; cmd = CMD_NEXT; minGap = 240;
-        } else {
-          btn = 5; cmd = CMD_VOLUP; minGap = 120;
-        }
-        if (now - lastTapMs >= minGap) {
-          lastTapMs = now;
-          activeBtn = btn;
-          activeBtnUntil = now + 200;
-          sendCtrlCmd(cmd);
-          if (activePage == PAGE_WEATHER) weatherScreen();
-          else if (activePage == PAGE_STOCK) stockScreen();
-          else if (activePage == PAGE_USAGE) usageScreen();
-          else renderMusicFrame();
+      } else if (abs(dx) < 45 && abs(dy) < 45 && dt < 1000) {
+        if (tY0 >= 356) {
+          uint8_t btn;
+          uint8_t cmd;
+          uint32_t minGap;
+          if (tX0 < 124) {
+            btn = 4; cmd = CMD_VOLDN; minGap = 120;
+          } else if (tX0 < 194) {
+            btn = 1; cmd = CMD_PREV; minGap = 240;
+          } else if (tX0 <= 272) {
+            btn = 2; cmd = CMD_PLAY; minGap = 240;
+          } else if (tX0 <= 342) {
+            btn = 3; cmd = CMD_NEXT; minGap = 240;
+          } else {
+            btn = 5; cmd = CMD_VOLUP; minGap = 120;
+          }
+          if (now - lastTapMs >= minGap) {
+            lastTapMs = now;
+            activeBtn = btn;
+            activeBtnUntil = now + 200;
+            sendCtrlCmd(cmd);
+            if (activePage == PAGE_WEATHER) weatherScreen();
+            else if (activePage == PAGE_STOCK) stockScreen();
+            else if (activePage == PAGE_USAGE) usageScreen();
+            else renderMusicFrame();
+          }
         }
       }
     }
@@ -939,6 +1117,15 @@ static void handleStream(Stream *link) {
   uint8_t type = hdr[0];
   uint32_t len = hdr[1] | (hdr[2] << 8) | (hdr[3] << 16) | ((uint32_t)hdr[4] << 24);
 
+  bool wasTimedOut = pcTimedOut;
+  bool powerUpdated = false;
+  lastPcRxMs = millis();
+  pcTimedOut = false;
+  if (wasTimedOut && disconnectScreenOff) {
+    disconnectScreenOff = false;
+    lastInteractMs = lastPcRxMs;
+  }
+
   if (type == 1 && len < 1024) {
     static char txt[1025];
     if (!readN(link, (uint8_t *)txt, len)) return;
@@ -948,7 +1135,7 @@ static void handleStream(Stream *link) {
     curTitle = nl < 0 ? s : s.substring(0, nl);
     curArtist = nl < 0 ? "" : s.substring(nl + 1);
     cacheMusicText();
-    if (activePage == PAGE_MUSIC) renderMusicFrame();
+    if (activePage == PAGE_MUSIC && !screenOff) renderMusicFrame();
     link->write(0x06);
   } else if (type == 6 && len >= 4) {
     uint8_t sh[4];
@@ -962,7 +1149,7 @@ static void handleStream(Stream *link) {
         hasArt = true;
         angleDeg = 0.0f;
         lastRotMs = millis();
-        if (activePage == PAGE_MUSIC) {
+        if (activePage == PAGE_MUSIC && !screenOff) {
           waitFlush();
           gfx0->fillScreen(RGB565_BLACK);
           gfx1->fillScreen(RGB565_BLACK);
@@ -1020,7 +1207,7 @@ static void handleStream(Stream *link) {
     displayMode = (mode != 0) ? 1 : 0;
     vidCurFrame = 0;
     lastVidMs = millis();
-    if (activePage == PAGE_MUSIC) {
+    if (activePage == PAGE_MUSIC && !screenOff) {
       waitFlush();
       gfx0->fillScreen(RGB565_BLACK);
       gfx1->fillScreen(RGB565_BLACK);
@@ -1034,7 +1221,7 @@ static void handleStream(Stream *link) {
     pageExplicit = true;
     if (pg != activePage) {
       activePage = pg;
-      renderActivePage();
+      if (!screenOff) renderActivePage();
     }
     link->write(0x06);
   } else if (type == 14 && len >= 4) {
@@ -1046,7 +1233,7 @@ static void handleStream(Stream *link) {
       if (!readN(link, (uint8_t *)(weatherBuf + (size_t)sy * LCD_WIDTH), (size_t)LCD_WIDTH * shh * 2)) return;
       if (sy + shh >= LCD_HEIGHT) {
         hasWeather = true;
-        if (activePage == PAGE_WEATHER) weatherScreen();
+        if (activePage == PAGE_WEATHER && !screenOff) weatherScreen();
       }
       link->write(0x06);
     } else {
@@ -1059,9 +1246,9 @@ static void handleStream(Stream *link) {
     if (!readN(link, &br, 1)) return;
     if (br < 12) br = 12;
     curBrightness = br;
-    waitFlush();  // evitar colision QSPI con Core 0
-    panel->setBrightness(curBrightness);
     brightSaveAt = millis() + 800;
+    updatePowerState(true);
+    powerUpdated = true;
     link->write(0x06);
   } else if (type == 16 && len >= 4) {
     uint8_t sh[4];
@@ -1072,7 +1259,7 @@ static void handleStream(Stream *link) {
       if (!readN(link, (uint8_t *)(stockBuf + (size_t)sy * LCD_WIDTH), (size_t)LCD_WIDTH * shh * 2)) return;
       if (sy + shh >= LCD_HEIGHT) {
         hasStock = true;
-        if (activePage == PAGE_STOCK) stockScreen();
+        if (activePage == PAGE_STOCK && !screenOff) stockScreen();
       }
       link->write(0x06);
     } else {
@@ -1085,7 +1272,7 @@ static void handleStream(Stream *link) {
     if (!readN(link, (uint8_t *)u, len)) return;
     u[len] = 0;
     usageTxt = String(u);
-    if (activePage == PAGE_USAGE) usageScreen();
+    if (activePage == PAGE_USAGE && !screenOff) usageScreen();
     link->write(0x06);
   } else if (type == 5 && len == 1) {
     uint8_t st;
@@ -1095,30 +1282,32 @@ static void handleStream(Stream *link) {
       musicPlaying = now;
       if (!pageExplicit) {
         activePage = musicPlaying ? PAGE_MUSIC : PAGE_USAGE;
-        renderActivePage();
-      } else if (activePage == PAGE_MUSIC) {
-        lastRotMs = millis();
-        lastVidMs = millis();
-        renderMusicFrame();
-      } else if (activePage == PAGE_WEATHER) {
-        weatherScreen();
-      } else if (activePage == PAGE_STOCK) {
-        stockScreen();
-      } else {
-        usageScreen();
+        if (!screenOff) renderActivePage();
+      } else if (!screenOff) {
+        if (activePage == PAGE_MUSIC) {
+          lastRotMs = millis();
+          lastVidMs = millis();
+          renderMusicFrame();
+        } else if (activePage == PAGE_WEATHER) {
+          weatherScreen();
+        } else if (activePage == PAGE_STOCK) {
+          stockScreen();
+        } else {
+          usageScreen();
+        }
       }
     }
     link->write(0x06);
   } else if (type == 3 && len == 0) {
     hasArt = false;
-    if (activePage == PAGE_MUSIC) renderMusicFrame();
+    if (activePage == PAGE_MUSIC && !screenOff) renderMusicFrame();
     link->write(0x06);
   } else if (type == 7 && len == 0) {
     link->write(0x06);
   } else if (type == 9 && len == sizeof(textAlpha)) {
     if (!readN(link, textAlpha, sizeof(textAlpha))) return;
     hasTextImg = true;
-    if (activePage == PAGE_MUSIC) renderMusicFrame();
+    if (activePage == PAGE_MUSIC && !screenOff) renderMusicFrame();
     link->write(0x06);
   } else if (type == 8 && len < 256) {
     static char wbuf[257];
@@ -1136,7 +1325,7 @@ static void handleStream(Stream *link) {
     }
     link->write(0x06);
     startWifi(ssid, pass);
-    if (activePage == PAGE_USAGE) usageScreen();
+    if (activePage == PAGE_USAGE && !screenOff) usageScreen();
   } else if (type == 17 && len < 256) {
     static char wbuf2[257];
     if (!readN(link, (uint8_t *)wbuf2, len)) return;
@@ -1155,7 +1344,7 @@ static void handleStream(Stream *link) {
           prefs.end();
         }
         startWifi(ssid, pass);
-        if (activePage == PAGE_USAGE) usageScreen();
+        if (activePage == PAGE_USAGE && !screenOff) usageScreen();
       }
     }
   } else if (type == 18 && len == 2) {
@@ -1164,9 +1353,42 @@ static void handleStream(Stream *link) {
     stockSubTotal = (sp[1] < 1) ? 1 : (sp[1] > 5 ? 5 : sp[1]);
     stockSubIdx = (sp[0] < stockSubTotal) ? sp[0] : (stockSubTotal - 1);
     link->write(0x06);
+  } else if (type == 19 && len == 6) {
+    uint8_t ec[6];
+    if (!readN(link, ec, 6)) return;
+    uint8_t newMode = (ec[0] <= ECO_MODE_ON) ? ec[0] : ECO_MODE_AUTO;
+    uint8_t newCap = (ec[1] < 12) ? 12 : ec[1];
+    uint16_t newDim = ec[2] | ((uint16_t)ec[3] << 8);
+    uint16_t newOff = ec[4] | ((uint16_t)ec[5] << 8);
+    if (newDim > 3600) newDim = 3600;
+    if (newOff > 3600) newOff = 3600;
+    if (newDim > 0 && newOff > 0 && newDim >= newOff) newDim = newOff - 1;
+    bool changed = (newMode != ecoMode || newCap != ecoBrightCap || newDim != ecoDimSec || newOff != ecoOffSec);
+    ecoMode = newMode;
+    ecoBrightCap = newCap;
+    ecoDimSec = newDim;
+    ecoOffSec = newOff;
+    if (changed) {
+      Preferences prefs;
+      if (prefs.begin("npcfg", false)) {
+        prefs.putUChar("ecomode", ecoMode);
+        prefs.putUChar("ecobrt", ecoBrightCap);
+        prefs.putUShort("ecodim", ecoDimSec);
+        prefs.putUShort("ecooff", ecoOffSec);
+        prefs.end();
+      }
+    }
+    link->write(0x06);
+    updatePowerState(true);
+    powerUpdated = true;
+    if (screenOff) sendCtrlCmd(CMD_SCREEN_OFF);
   } else {
     uint8_t d;
     while (len-- && readN(link, &d, 1)) {}
+  }
+
+  if (wasTimedOut && !powerUpdated) {
+    updatePowerState(false);
   }
 }
 
@@ -1225,6 +1447,10 @@ void setup() {
     pmu.enableVbusVoltageMeasure();
     pmu.setBLDO1Voltage(3300);
     pmu.enableBLDO1();
+    pmu.setPowerKeyPressOffTime(XPOWERS_POWEROFF_6S);
+    pmu.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
+    pmu.enableIRQ(XPOWERS_AXP2101_PKEY_SHORT_IRQ);
+    pmu.clearIrqStatus();
     delay(50);
   }
   Serial.println("NowPlaying: init display");
@@ -1240,6 +1466,15 @@ void setup() {
     if (prefs.begin("npcfg", true)) {
       curBrightness = prefs.getUChar("bright", 180);
       if (curBrightness < 12) curBrightness = 12;
+      ecoMode = prefs.getUChar("ecomode", ECO_MODE_AUTO);
+      if (ecoMode > ECO_MODE_ON) ecoMode = ECO_MODE_AUTO;
+      ecoBrightCap = prefs.getUChar("ecobrt", 89);
+      if (ecoBrightCap < 12) ecoBrightCap = 12;
+      ecoDimSec = prefs.getUShort("ecodim", 60);
+      if (ecoDimSec > 3600) ecoDimSec = 60;
+      ecoOffSec = prefs.getUShort("ecooff", 180);
+      if (ecoOffSec > 3600) ecoOffSec = 180;
+      if (ecoDimSec > 0 && ecoOffSec > 0 && ecoDimSec >= ecoOffSec) ecoDimSec = ecoOffSec - 1;
       prefs.end();
     }
   }
@@ -1249,6 +1484,8 @@ void setup() {
   initWifiFromNvs();
   bootPattern();
   usageScreen();
+  lastInteractMs = lastPcRxMs = millis();
+  updatePowerState(true);
   Serial.println("NowPlaying: ready");
 }
 
@@ -1264,8 +1501,10 @@ void loop() {
     return;
   }
 
+  pollPowerKey();
   pollTouch();
   refreshBattery(false);
+  updatePowerState(false);
 
   if (brightSaveAt && (int32_t)(millis() - brightSaveAt) >= 0) {
     brightSaveAt = 0;
@@ -1278,13 +1517,15 @@ void loop() {
 
   if (activeBtn && millis() >= activeBtnUntil) {
     activeBtn = 0;
-    if (activePage == PAGE_WEATHER) weatherScreen();
-    else if (activePage == PAGE_STOCK) stockScreen();
-    else if (activePage == PAGE_USAGE) usageScreen();
-    else renderMusicFrame();
+    if (!screenOff) {
+      if (activePage == PAGE_WEATHER) weatherScreen();
+      else if (activePage == PAGE_STOCK) stockScreen();
+      else if (activePage == PAGE_USAGE) usageScreen();
+      else renderMusicFrame();
+    }
   }
 
-  if (activePage == PAGE_MUSIC && musicPlaying) {
+  if (!screenOff && !ecoActive && activePage == PAGE_MUSIC && musicPlaying) {
     uint32_t now = millis();
     if (displayMode == 1 && vidBuf && vidLoadedFrames > 0) {
       uint32_t period = 1000 / max((uint16_t)1, vidFps);
@@ -1304,5 +1545,17 @@ void loop() {
       }
     }
   }
-  delay(1);
+
+  bool busy = gTouchIrq || Serial.available() > 0 || (wifiClient && wifiClient.connected() && wifiClient.available() > 0);
+  if (!busy) {
+    if (screenOff) {
+      delay(30);
+    } else if (ecoActive) {
+      delay(20);
+    } else if (activePage == PAGE_MUSIC && musicPlaying && (hasArt || (displayMode == 1 && vidBuf && vidLoadedFrames > 0))) {
+      delay(1);
+    } else {
+      delay(10);
+    }
+  }
 }

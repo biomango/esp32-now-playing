@@ -82,6 +82,8 @@ CMD_SWIPE_STOCK = 0x19
 CMD_STOCK_PREV = 0x1A
 CMD_STOCK_NEXT = 0x1B
 CMD_SWIPE_STOCK_LAST = 0x1C
+CMD_SCREEN_OFF = 0x1D
+CMD_SCREEN_ON = 0x1E
 SWIPE_CMD_TO_PAGE = {
     CMD_SWIPE_USAGE: "usage",
     CMD_SWIPE_MUSIC: "music",
@@ -102,7 +104,12 @@ ALL_TOUCH_CMDS = (
     CMD_STOCK_PREV,
     CMD_STOCK_NEXT,
     CMD_SWIPE_STOCK_LAST,
+    CMD_SCREEN_OFF,
+    CMD_SCREEN_ON,
 )
+
+ECO_MODES = ("off", "auto", "on")
+ECO_MODE_TO_ID = {"off": 0, "auto": 1, "on": 2}
 
 VK_VOLUME_DOWN = 0xAE
 VK_VOLUME_UP = 0xAF
@@ -136,6 +143,7 @@ _pending_weather_refresh = False
 _pending_stock_refresh = False
 _pending_page_recalc = False
 _pending_brightness: int | None = None
+_pending_eco_sync = False
 _settings_win_open = False
 _state_lock = threading.Lock()
 _display_mode = "cd"  # "cd" or "video"
@@ -148,6 +156,10 @@ _carousel_pages = list(ALL_PAGE_KEYS)
 _weather_city = ""  # "" = auto-detect current region
 _stock_symbols: list[str] = list(DEFAULT_STOCK_SYMBOLS)
 _brightness = 70  # percent (5..100)
+_eco_mode = "auto"  # "off", "auto", or "on"
+_eco_brightness = 35  # percent (5..100)
+_eco_dim_sec = 60  # seconds (0..3600, 0 = disabled)
+_eco_off_sec = 180  # seconds (0..3600, 0 = disabled)
 
 _cached_weather_rgb565: bytes | None = None
 _cached_weather_info: dict | None = None
@@ -312,6 +324,29 @@ def brightness_to_u8(pct: int) -> int:
     return max(12, min(255, round(p * 255 / 100)))
 
 
+def normalize_eco_mode(val, default: str = "auto") -> str:
+    s = str(val or "").strip().lower()
+    return s if s in ECO_MODE_TO_ID else default
+
+
+def normalize_eco_sec(val, default: int) -> int:
+    try:
+        sec = int(val)
+    except Exception:
+        sec = default
+    return max(0, min(3600, sec))
+
+
+def pack_eco_config(mode: str, bright_pct: int, dim_sec: int, off_sec: int) -> bytes:
+    m = ECO_MODE_TO_ID[normalize_eco_mode(mode)]
+    b = brightness_to_u8(bright_pct)
+    ds = normalize_eco_sec(dim_sec, 60)
+    os_ = normalize_eco_sec(off_sec, 180)
+    if ds > 0 and os_ > 0 and ds >= os_:
+        ds = os_ - 1
+    return struct.pack("<BBHH", m, b, ds, os_)
+
+
 def persist_settings():
     with _state_lock:
         snap = {
@@ -325,6 +360,10 @@ def persist_settings():
             "weather_city": _weather_city,
             "stock_symbols": list(_stock_symbols),
             "brightness": _brightness,
+            "eco_mode": _eco_mode,
+            "eco_brightness": _eco_brightness,
+            "eco_dim_sec": _eco_dim_sec,
+            "eco_off_sec": _eco_off_sec,
         }
     cfg = load_config()
     cfg.update(snap)
@@ -1798,7 +1837,7 @@ def drain_touch_cmds(link):
 def send_packet(link, kind: int, payload: bytes) -> bool:
     drain_touch_cmds(link)
     link.write(packet(kind, payload))
-    deadline = time.monotonic() + 0.8
+    deadline = time.monotonic() + 1.2
     while time.monotonic() < deadline:
         rem = max(0.05, deadline - time.monotonic())
         b = link.read_one(rem)
@@ -1922,7 +1961,7 @@ def probe_wifi(saved_ip: str | None = None):
 
 async def run_session(link, mgr):
     global _pending_wifi_creds, _pending_mode_sync, _pending_video_path
-    global _pending_weather_refresh, _pending_stock_refresh, _pending_page_recalc, _manual_page, _pending_brightness
+    global _pending_weather_refresh, _pending_stock_refresh, _pending_page_recalc, _manual_page, _pending_brightness, _pending_eco_sync
     global _cached_weather_rgb565, _cached_weather_info, _cached_weather_city, _cached_weather_ts
     global _cached_stock_pages, _cached_stock_quotes, _cached_stock_key, _cached_stock_ts
 
@@ -1942,6 +1981,10 @@ async def run_session(link, mgr):
     stock_sub_idx = 0
     last_sent_stock_sub = -1
     next_stock_sub_at = 0.0
+    esp_screen_off = False
+    deferred_weather = False
+    deferred_stock = False
+    deferred_page_recalc = False
     scheduler = PageScheduler()
 
     with _state_lock:
@@ -1950,13 +1993,16 @@ async def run_session(link, mgr):
         init_city = _weather_city
         init_stocks = list(_stock_symbols)
         init_brightness = _brightness
+        init_eco = (_eco_mode, _eco_brightness, _eco_dim_sec, _eco_off_sec)
         _pending_page_recalc = False
         _pending_brightness = None
+        _pending_eco_sync = False
 
     if init_mode == "video" and init_vid and os.path.isfile(init_vid):
         await asyncio.to_thread(send_video, link, init_vid)
     send_packet(link, 12, bytes([1 if init_mode == "video" else 0]))
     send_packet(link, 15, bytes([brightness_to_u8(init_brightness)]))
+    send_packet(link, 19, pack_eco_config(*init_eco))
 
     if isinstance(link, SerialTransport):
         cfg = load_config()
@@ -1991,20 +2037,21 @@ async def run_session(link, mgr):
         next_stock = 0.0
 
     def _refresh_status(page: str):
+        suffix = " [熄屏省電]" if esp_screen_off else ""
         if page == "music":
             if is_playing and cur_song_label:
-                set_status(f"Spotify: {cur_song_label}", connected=True)
+                set_status(f"Spotify: {cur_song_label}{suffix}", connected=True)
             else:
-                set_status(f"Connected ({link.label}) - Music", connected=True)
+                set_status(f"Connected ({link.label}) - Music{suffix}", connected=True)
         elif page == "weather":
             w = _cached_weather_info
             if w:
                 set_status(
-                    f"Connected ({link.label}) - {w['city']} {w['temp']}°C {w['desc']}",
+                    f"Connected ({link.label}) - {w['city']} {w['temp']}°C {w['desc']}{suffix}",
                     connected=True,
                 )
             else:
-                set_status(f"Connected ({link.label}) - Weather", connected=True)
+                set_status(f"Connected ({link.label}) - Weather{suffix}", connected=True)
         elif page == "stock":
             qs = _cached_stock_quotes
             if qs:
@@ -2014,19 +2061,43 @@ async def run_session(link, mgr):
                 pct_s = f" {pct0:+.2f}%" if pct0 is not None else ""
                 pg_s = f" [{stock_sub_idx + 1}/{len(_cached_stock_pages)}]" if len(_cached_stock_pages) > 1 else ""
                 set_status(
-                    f"Connected ({link.label}) - {q0['sym']} {p0}{pct_s} ({len(qs)}檔{pg_s})",
+                    f"Connected ({link.label}) - {q0['sym']} {p0}{pct_s} ({len(qs)}檔{pg_s}){suffix}",
                     connected=True,
                 )
             else:
-                set_status(f"Connected ({link.label}) - Stocks", connected=True)
+                set_status(f"Connected ({link.label}) - Stocks{suffix}", connected=True)
         else:
-            set_status(f"Connected ({link.label}) - AI Usage", connected=True)
+            set_status(f"Connected ({link.label}) - AI Usage{suffix}", connected=True)
 
     while not _stop_event.is_set():
         drain_touch_cmds(link)
         while _pending_cmds:
             cmd = _pending_cmds.pop(0)
-            if cmd in SWIPE_CMD_TO_PAGE:
+            if cmd == CMD_SCREEN_OFF:
+                esp_screen_off = True
+                log.info("ESP32 screen OFF (power saving)")
+                _refresh_status(last_sent_page or "usage")
+            elif cmd == CMD_SCREEN_ON:
+                esp_screen_off = False
+                log.info("ESP32 screen ON")
+                with _state_lock:
+                    cur_sec_wake = _carousel_interval
+                mono_wake = time.monotonic()
+                scheduler.next_switch = mono_wake + normalize_carousel_interval(cur_sec_wake)
+                next_stock_sub_at = mono_wake + normalize_carousel_interval(cur_sec_wake)
+                if deferred_weather:
+                    next_weather = 0.0
+                    deferred_weather = False
+                if deferred_stock:
+                    next_stock = 0.0
+                    deferred_stock = False
+                if deferred_page_recalc:
+                    with _state_lock:
+                        _pending_page_recalc = True
+                    deferred_page_recalc = False
+                _refresh_status(last_sent_page or "usage")
+            elif cmd in SWIPE_CMD_TO_PAGE:
+                esp_screen_off = False
                 swiped = SWIPE_CMD_TO_PAGE[cmd]
                 with _state_lock:
                     cur_sm = _switch_mode
@@ -2059,6 +2130,7 @@ async def run_session(link, mgr):
                 _refresh_status(swiped)
                 log.info("Touch swipe -> page '%s'", swiped)
             elif cmd in (CMD_STOCK_PREV, CMD_STOCK_NEXT):
+                esp_screen_off = False
                 if _cached_stock_pages:
                     total_p = len(_cached_stock_pages)
                     if cmd == CMD_STOCK_NEXT and stock_sub_idx + 1 < total_p:
@@ -2078,11 +2150,13 @@ async def run_session(link, mgr):
                 _refresh_status("stock")
                 log.info("Touch stock subpage -> %d/%d", stock_sub_idx + 1, max(1, len(_cached_stock_pages)))
             else:
+                esp_screen_off = False
                 await handle_cmd(cmd, mgr)
 
         creds = None
         new_vid = None
         sync_mode = False
+        sync_eco = False
         do_weather_refresh = False
         do_stock_refresh = False
         do_page_recalc = False
@@ -2097,6 +2171,9 @@ async def run_session(link, mgr):
             if _pending_mode_sync:
                 sync_mode = True
                 _pending_mode_sync = False
+            if _pending_eco_sync:
+                sync_eco = True
+                _pending_eco_sync = False
             if _pending_weather_refresh:
                 do_weather_refresh = True
                 _pending_weather_refresh = False
@@ -2117,6 +2194,7 @@ async def run_session(link, mgr):
             cur_carousel_pages = list(_carousel_pages)
             cur_city = _weather_city
             cur_stocks = list(_stock_symbols)
+            cur_eco = (_eco_mode, _eco_brightness, _eco_dim_sec, _eco_off_sec)
 
         if _cached_weather_city != cur_city:
             do_weather_refresh = True
@@ -2125,6 +2203,9 @@ async def run_session(link, mgr):
 
         if new_bright is not None:
             send_packet(link, 15, bytes([brightness_to_u8(new_bright)]))
+
+        if sync_eco:
+            send_packet(link, 19, pack_eco_config(*cur_eco))
 
         if creds is not None:
             ssid, pw = creds
@@ -2146,6 +2227,16 @@ async def run_session(link, mgr):
             next_ping = now + 10.0
             if not send_packet(link, 7, b""):
                 raise TransportError("keepalive ping timeout")
+
+        if esp_screen_off:
+            if do_weather_refresh:
+                deferred_weather = True
+            if do_stock_refresh:
+                deferred_stock = True
+            if do_page_recalc:
+                deferred_page_recalc = True
+            await asyncio.sleep(0.15)
+            continue
 
         if do_weather_refresh or now >= next_weather:
             w = await asyncio.to_thread(fetch_weather, cur_city)
@@ -2349,6 +2440,10 @@ def open_settings_dialog():
         init_city = _weather_city
         init_stocks = list(_stock_symbols)
         init_bright = _brightness
+        init_eco_mode = _eco_mode
+        init_eco_bright = _eco_brightness
+        init_eco_dim = _eco_dim_sec
+        init_eco_off = _eco_off_sec
 
     def _ui():
         global _settings_win_open
@@ -2509,6 +2604,50 @@ def open_settings_dialog():
                     command=lambda v=bp: set_bright_preset(v),
                 ).pack(side="left", padx=2)
 
+            # 6. Power saving mode
+            f_eco = tk.LabelFrame(root, text="省電模式（低電量 ≤20% 自動強制啟用）", padx=10, pady=6)
+            f_eco.pack(fill="x", **pad)
+            eco_mode_var = tk.StringVar(value=init_eco_mode)
+            eco_bright_var = tk.IntVar(value=init_eco_bright)
+            eco_bright_pct_var = tk.StringVar(value=f"{init_eco_bright}%")
+            eco_dim_var = tk.StringVar(value=str(init_eco_dim))
+            eco_off_var = tk.StringVar(value=str(init_eco_off))
+
+            f_eco_m = tk.Frame(f_eco)
+            f_eco_m.pack(fill="x")
+            for val_m, lbl_m in (("auto", "自動（用電池時）"), ("on", "強制開啟"), ("off", "關閉")):
+                tk.Radiobutton(f_eco_m, text=lbl_m, variable=eco_mode_var, value=val_m).pack(
+                    side="left", padx=(0, 10)
+                )
+
+            f_eco_b = tk.Frame(f_eco)
+            f_eco_b.pack(fill="x", pady=(4, 0))
+            tk.Label(f_eco_b, text="省電亮度上限：").pack(side="left")
+            tk.Scale(
+                f_eco_b,
+                from_=5,
+                to=100,
+                orient="horizontal",
+                showvalue=False,
+                length=150,
+                variable=eco_bright_var,
+                command=lambda val: eco_bright_pct_var.set(f"{normalize_brightness(int(float(val)))}%"),
+            ).pack(side="left")
+            tk.Label(f_eco_b, textvariable=eco_bright_pct_var, width=5).pack(side="left", padx=(6, 0))
+
+            f_eco_t = tk.Frame(f_eco)
+            f_eco_t.pack(fill="x", pady=(4, 0))
+            tk.Label(f_eco_t, text="閒置變暗(秒)：").pack(side="left")
+            tk.Spinbox(f_eco_t, from_=0, to=3600, textvariable=eco_dim_var, width=5).pack(side="left", padx=(2, 12))
+            tk.Label(f_eco_t, text="自動熄屏(秒)：").pack(side="left")
+            tk.Spinbox(f_eco_t, from_=0, to=3600, textvariable=eco_off_var, width=5).pack(side="left", padx=(2, 0))
+
+            tk.Label(
+                f_eco,
+                text="（0＝停用；省電時音樂靜止不轉、斷線 30 秒自動熄屏、短按電源鍵可手動開關）",
+                fg="#666666",
+            ).pack(anchor="w", pady=(3, 0))
+
             def sync_states(*_):
                 is_manual = (mode_var.get() == "manual")
                 for b in man_btns:
@@ -2536,6 +2675,7 @@ def open_settings_dialog():
                 global _switch_mode, _manual_page, _carousel_enabled
                 global _carousel_interval, _carousel_pages, _weather_city, _stock_symbols
                 global _brightness, _pending_page_recalc, _pending_weather_refresh, _pending_stock_refresh, _pending_brightness
+                global _eco_mode, _eco_brightness, _eco_dim_sec, _eco_off_sec, _pending_eco_sync
 
                 try:
                     sec = int(sec_var.get().strip())
@@ -2544,6 +2684,19 @@ def open_settings_dialog():
                     return
                 if sec < 3 or sec > 3600:
                     messagebox.showwarning("數值範圍", "輪播秒數需介於 3 到 3600 秒之間。", parent=root)
+                    return
+
+                try:
+                    eco_dim = int(eco_dim_var.get().strip())
+                    eco_off = int(eco_off_var.get().strip())
+                except ValueError:
+                    messagebox.showwarning("格式錯誤", "變暗與自動熄屏秒數請輸入整數（0 ～ 3600 秒）。", parent=root)
+                    return
+                if eco_dim < 0 or eco_dim > 3600 or eco_off < 0 or eco_off > 3600:
+                    messagebox.showwarning("數值範圍", "變暗與自動熄屏秒數需介於 0 到 3600 秒之間。", parent=root)
+                    return
+                if eco_dim > 0 and eco_off > 0 and eco_dim >= eco_off:
+                    messagebox.showwarning("數值設定", "變暗秒數需小於自動熄屏秒數（或設為 0 停用）。", parent=root)
                     return
 
                 pages = []
@@ -2571,6 +2724,8 @@ def open_settings_dialog():
 
                 new_city = city_var.get().strip()
                 new_bright = normalize_brightness(bright_var.get())
+                new_eco_mode = normalize_eco_mode(eco_mode_var.get())
+                new_eco_bright = normalize_brightness(eco_bright_var.get(), 35)
                 with _state_lock:
                     city_changed = (new_city != _weather_city)
                     stocks_changed = (new_stocks != _stock_symbols)
@@ -2584,6 +2739,11 @@ def open_settings_dialog():
                     _stock_symbols = new_stocks
                     _brightness = new_bright
                     _pending_brightness = new_bright
+                    _eco_mode = new_eco_mode
+                    _eco_brightness = new_eco_bright
+                    _eco_dim_sec = eco_dim
+                    _eco_off_sec = eco_off
+                    _pending_eco_sync = True
                     _pending_page_recalc = True
                     if refresh_wx or city_changed:
                         _pending_weather_refresh = True
@@ -2705,6 +2865,7 @@ def open_video_picker():
 def run_tray(fixed_target: str | None):
     global _tray_icon, _display_mode, _video_path, _brightness
     global _switch_mode, _manual_page, _carousel_enabled, _carousel_interval, _carousel_pages, _weather_city, _stock_symbols
+    global _eco_mode, _eco_brightness, _eco_dim_sec, _eco_off_sec
 
     cfg = load_config()
     _display_mode = cfg.get("display_mode", "cd")
@@ -2723,6 +2884,12 @@ def run_tray(fixed_target: str | None):
     _weather_city = str(cfg.get("weather_city", "")).strip()
     _stock_symbols = normalize_stock_symbols(cfg.get("stock_symbols"))
     _brightness = normalize_brightness(cfg.get("brightness", 70))
+    _eco_mode = normalize_eco_mode(cfg.get("eco_mode", "auto"))
+    _eco_brightness = normalize_brightness(cfg.get("eco_brightness", 35), 35)
+    _eco_dim_sec = normalize_eco_sec(cfg.get("eco_dim_sec", 60), 60)
+    _eco_off_sec = normalize_eco_sec(cfg.get("eco_off_sec", 180), 180)
+    if _eco_dim_sec > 0 and _eco_off_sec > 0 and _eco_dim_sec >= _eco_off_sec:
+        _eco_dim_sec = _eco_off_sec - 1
 
     t = threading.Thread(target=lambda: asyncio.run(worker_main(fixed_target)), daemon=True)
     t.start()
@@ -2761,6 +2928,16 @@ def run_tray(fixed_target: str | None):
         with _state_lock:
             _brightness = p
             _pending_brightness = p
+        persist_settings()
+        if _tray_icon is not None:
+            _tray_icon.update_menu()
+
+    def set_eco_mode(mode: str):
+        global _eco_mode, _pending_eco_sync
+        m = normalize_eco_mode(mode)
+        with _state_lock:
+            _eco_mode = m
+            _pending_eco_sync = True
         persist_settings()
         if _tray_icon is not None:
             _tray_icon.update_menu()
@@ -2884,6 +3061,32 @@ def run_tray(fixed_target: str | None):
         ],
     )
 
+    def make_eco_action(m: str):
+        def _act(icon, item):
+            set_eco_mode(m)
+        return _act
+
+    def make_eco_checked(m: str):
+        def _chk(item):
+            return _eco_mode == m
+        return _chk
+
+    eco_menu = pystray.Menu(
+        *[
+            pystray.MenuItem(
+                lbl,
+                make_eco_action(m),
+                checked=make_eco_checked(m),
+                radio=True,
+            )
+            for m, lbl in (
+                ("auto", "自動（用電池時）"),
+                ("on", "強制開啟"),
+                ("off", "關閉"),
+            )
+        ],
+    )
+
     bg_menu = pystray.Menu(
         pystray.MenuItem("旋轉 CD 封面", on_mode_cd, checked=lambda item: _display_mode == "cd", radio=True),
         pystray.MenuItem("循環小影片 / GIF", on_mode_video, checked=lambda item: _display_mode == "video", radio=True),
@@ -2897,6 +3100,7 @@ def run_tray(fixed_target: str | None):
         pystray.MenuItem("切換模式", switch_menu),
         pystray.MenuItem("輪播設定", carousel_menu),
         pystray.MenuItem("螢幕亮度", bright_menu),
+        pystray.MenuItem("省電模式", eco_menu),
         pystray.MenuItem("音樂背景", bg_menu),
         pystray.MenuItem("立即更新天氣", on_refresh_weather),
         pystray.MenuItem("立即更新行情", on_refresh_stocks),
