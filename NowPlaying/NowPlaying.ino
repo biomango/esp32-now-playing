@@ -439,25 +439,36 @@ static void drawBatteryBadge() {
 
 static void drawControls(int cy, bool isPlaying) {
   uint8_t hi = (millis() < activeBtnUntil) ? activeBtn : 0;
-  uint16_t cPrev  = (hi == 1) ? 0x07FF : RGB565_WHITE;
-  uint16_t cPlay  = (hi == 2) ? 0x07FF : RGB565_WHITE;
-  uint16_t cNext  = (hi == 3) ? 0x07FF : RGB565_WHITE;
-  uint16_t cVolDn = (hi == 4) ? 0x07FF : RGB565_WHITE;
-  uint16_t cVolUp = (hi == 5) ? 0x07FF : RGB565_WHITE;
   int vcy = cy - 12;
 
   // Vol -
-  gfx->drawCircle(BTN_VOLDN_X, vcy, 16, cVolDn);
-  gfx->fillRect(BTN_VOLDN_X - 7, vcy - 1, 15, 3, cVolDn);
+  if (hi == 4) {
+    gfx->fillCircle(BTN_VOLDN_X, vcy, 16, RGB565_WHITE);
+    gfx->fillRect(BTN_VOLDN_X - 7, vcy - 1, 15, 3, RGB565_BLACK);
+  } else {
+    gfx->drawCircle(BTN_VOLDN_X, vcy, 16, RGB565_WHITE);
+    gfx->fillRect(BTN_VOLDN_X - 7, vcy - 1, 15, 3, RGB565_WHITE);
+  }
 
   // Previous (|<)
+  uint16_t cPrev = RGB565_WHITE;
+  if (hi == 1) {
+    gfx->fillCircle(BTN_PREV_X, cy, 21, RGB565_WHITE);
+    cPrev = RGB565_BLACK;
+  }
   gfx->fillRect(BTN_PREV_X - 15, cy - 11, 4, 22, cPrev);
   gfx->fillTriangle(BTN_PREV_X - 9, cy, BTN_PREV_X + 11, cy - 11, BTN_PREV_X + 11, cy + 11, cPrev);
 
   // Play / Pause circle
   int r = isPlaying ? 26 : 23;
-  gfx->drawCircle(BTN_PLAY_X, cy, r, cPlay);
-  gfx->drawCircle(BTN_PLAY_X, cy, r - 1, cPlay);
+  uint16_t cPlay = RGB565_WHITE;
+  if (hi == 2) {
+    gfx->fillCircle(BTN_PLAY_X, cy, r, RGB565_WHITE);
+    cPlay = RGB565_BLACK;
+  } else {
+    gfx->drawCircle(BTN_PLAY_X, cy, r, RGB565_WHITE);
+    gfx->drawCircle(BTN_PLAY_X, cy, r - 1, RGB565_WHITE);
+  }
   if (isPlaying) {
     gfx->fillRect(BTN_PLAY_X - 8, cy - 10, 6, 20, cPlay);
     gfx->fillRect(BTN_PLAY_X + 2, cy - 10, 6, 20, cPlay);
@@ -466,13 +477,24 @@ static void drawControls(int cy, bool isPlaying) {
   }
 
   // Next (>|)
+  uint16_t cNext = RGB565_WHITE;
+  if (hi == 3) {
+    gfx->fillCircle(BTN_NEXT_X, cy, 21, RGB565_WHITE);
+    cNext = RGB565_BLACK;
+  }
   gfx->fillTriangle(BTN_NEXT_X - 11, cy - 11, BTN_NEXT_X - 11, cy + 11, BTN_NEXT_X + 9, cy, cNext);
   gfx->fillRect(BTN_NEXT_X + 11, cy - 11, 4, 22, cNext);
 
   // Vol +
-  gfx->drawCircle(BTN_VOLUP_X, vcy, 16, cVolUp);
-  gfx->fillRect(BTN_VOLUP_X - 7, vcy - 1, 15, 3, cVolUp);
-  gfx->fillRect(BTN_VOLUP_X - 1, vcy - 7, 3, 15, cVolUp);
+  if (hi == 5) {
+    gfx->fillCircle(BTN_VOLUP_X, vcy, 16, RGB565_WHITE);
+    gfx->fillRect(BTN_VOLUP_X - 7, vcy - 1, 15, 3, RGB565_BLACK);
+    gfx->fillRect(BTN_VOLUP_X - 1, vcy - 7, 3, 15, RGB565_BLACK);
+  } else {
+    gfx->drawCircle(BTN_VOLUP_X, vcy, 16, RGB565_WHITE);
+    gfx->fillRect(BTN_VOLUP_X - 7, vcy - 1, 15, 3, RGB565_WHITE);
+    gfx->fillRect(BTN_VOLUP_X - 1, vcy - 7, 3, 15, RGB565_WHITE);
+  }
 }
 
 static void drawTitleOverlay() {
