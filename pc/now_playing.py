@@ -10,6 +10,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from datetime import datetime, timezone
+import hashlib
 from io import BytesIO
 import json
 import logging
@@ -111,6 +112,12 @@ ALL_TOUCH_CMDS = (
 ECO_MODES = ("off", "auto", "on")
 ECO_MODE_TO_ID = {"off": 0, "auto": 1, "on": 2}
 
+GITHUB_REPO = "biomango/esp32-now-playing"
+OTA_ASSET_NAME = "NowPlaying-app-0x10000.bin"
+OTA_CHUNK_SIZE = 4096
+OTA_MIN_SIZE = 65536
+OTA_MAX_SIZE = 3145728  # 3 MB OTA slot (app3M_fat9M_16MB)
+
 VK_VOLUME_DOWN = 0xAE
 VK_VOLUME_UP = 0xAF
 VK_MEDIA_NEXT_TRACK = 0xB0
@@ -144,7 +151,11 @@ _pending_stock_refresh = False
 _pending_page_recalc = False
 _pending_brightness: int | None = None
 _pending_eco_sync = False
+_pending_ota: tuple[bytes, str, object] | None = None
 _settings_win_open = False
+_ota_win_open = False
+_esp_connected = False
+_esp_conn_label = ""
 _state_lock = threading.Lock()
 _display_mode = "cd"  # "cd" or "video"
 _video_path: str | None = None
@@ -1680,9 +1691,10 @@ def render_stock_page(items: list[dict], page_idx: int, total_pages: int) -> byt
         ty = box[1] + (box[3] - box[1] - (by1 - by0)) / 2 - by0
         td.text((tx, ty), text, fill=fill, font=font)
 
-    hdr = "自選行情" if total_pages <= 1 else f"自選行情  ·  {page_idx + 1}/{total_pages}"
-    hw = td.textlength(hdr, font=f_hdr)
-    td.text(((LCD_SIZE - hw) / 2, 34), hdr, fill=(224, 236, 250, 255), font=f_hdr)
+    if total_pages > 1:
+        hdr = f"{page_idx + 1}/{total_pages}"
+        hw = td.textlength(hdr, font=f_hdr)
+        td.text(((LCD_SIZE - hw) / 2, 36), hdr, fill=(200, 214, 235, 255), font=f_hdr)
 
     mkt_meta = {
         "tw": ("台", (29, 78, 216, 255)),
@@ -1851,6 +1863,129 @@ def send_packet(link, kind: int, payload: bytes) -> bool:
     return False
 
 
+def validate_ota_firmware(data: bytes) -> tuple[bool, str]:
+    if not data or len(data) < OTA_MIN_SIZE:
+        return False, "檔案過小，不是有效的 ESP32 韌體映像。"
+    if len(data) > OTA_MAX_SIZE:
+        return (
+            False,
+            f"這個檔案超過 3 MB（可能是 16 MB 的完整映像檔 NowPlaying-firmware.bin）。\n"
+            f"一鍵更新請選擇 {OTA_ASSET_NAME}（約 1.4 MB）。",
+        )
+    if data[0] != 0xE9:
+        return False, f"檔案開頭魔術字元錯誤（應為 0xE9），請確認是否為 {OTA_ASSET_NAME}。"
+    return True, ""
+
+
+def send_ota_packet(link, kind: int, payload: bytes, timeout: float = 8.0) -> str:
+    drain_touch_cmds(link)
+    link.write(packet(kind, payload))
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        rem = max(0.05, min(0.5, deadline - time.monotonic()))
+        b = link.read_one(rem)
+        if not b:
+            continue
+        v = b[0]
+        if v == 0x06:
+            return "ack"
+        if v == 0x15:
+            return "nack"
+        if v in ALL_TOUCH_CMDS:
+            _pending_cmds.append(v)
+    return "timeout"
+
+
+def send_ota_firmware(link, fw_bytes: bytes, progress_cb=None) -> tuple[bool, str, str]:
+    ok, err = validate_ota_firmware(fw_bytes)
+    if not ok:
+        return False, "invalid", err
+
+    total = len(fw_bytes)
+    md5_hex = hashlib.md5(fw_bytes).hexdigest().encode("ascii")
+    if progress_cb is not None:
+        try:
+            progress_cb(0, total, "flashing", "正在初始化 ESP32 更新分割區...")
+        except Exception:
+            pass
+
+    res = send_ota_packet(link, 20, struct.pack("<I", total) + md5_hex, timeout=12.0)
+    if res == "nack":
+        return (
+            False,
+            "no_ota_partition",
+            "ESP32 尚未切換為支援無線更新的分割表（或韌體空間不足）。\n"
+            "請先用 USB 燒錄一次新版 NowPlaying-firmware.bin（位址 0x0），之後即可永久免拆線一鍵更新！",
+        )
+    if res != "ack":
+        return False, "timeout", "ESP32 未回應更新初始化（請確認 ESP32 已更新至支援 OTA 的版本）。"
+
+    offset = 0
+    last_status_pct = -10
+    while offset < total:
+        if _stop_event.is_set():
+            return False, "cancelled", "使用者已中止更新。"
+        chunk = fw_bytes[offset : offset + OTA_CHUNK_SIZE]
+        res = send_ota_packet(link, 21, struct.pack("<I", offset) + chunk, timeout=6.0)
+        if res == "nack":
+            return False, "write_error", f"ESP32 寫入失敗（位址 {offset}），原有系統未受損。"
+        if res != "ack":
+            return False, "timeout", f"傳送中斷逾時（位址 {offset}），ESP32 將保留原有系統。"
+        offset += len(chunk)
+        pct = (offset * 100) // total
+        if pct - last_status_pct >= 10 or offset == total:
+            last_status_pct = pct
+            set_status(f"Updating ESP32 ({pct}%)...", connected=True)
+        if progress_cb is not None:
+            try:
+                progress_cb(offset, total, "flashing", f"正在寫入 ESP32 韌體... ({pct}%)")
+            except Exception:
+                pass
+
+    if progress_cb is not None:
+        try:
+            progress_cb(total, total, "flashing", "正在驗證 MD5 並切換開機分區...")
+        except Exception:
+            pass
+    res = send_ota_packet(link, 22, b"", timeout=12.0)
+    if res != "ack":
+        return False, "verify_error", "韌體 MD5 驗證或切換開機分區失敗，ESP32 將維持舊版啟動。"
+    return True, "ok", "ESP32 韌體更新完成！正在重新啟動，所有 Wi-Fi 與設定皆已保留。"
+
+
+def fetch_latest_github_ota() -> tuple[str, str, int] | None:
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+    data = _http_get_json(url, timeout=8.0)
+    if not data:
+        return None
+    tag = str(data.get("tag_name") or "").strip()
+    for asset in data.get("assets") or []:
+        if asset.get("name") == OTA_ASSET_NAME and asset.get("browser_download_url"):
+            return tag or "latest", str(asset["browser_download_url"]), int(asset.get("size") or 0)
+    return None
+
+
+def download_ota_bytes(url: str, progress_cb=None) -> bytes:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "NowPlayingPC/1.0", "Accept": "application/octet-stream"},
+    )
+    buf = bytearray()
+    with urllib.request.urlopen(req, timeout=20.0) as resp:
+        total = int(resp.headers.get("Content-Length") or 0)
+        while True:
+            chunk = resp.read(16384)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if progress_cb is not None:
+                try:
+                    progress_cb(len(buf), total)
+                except Exception:
+                    pass
+    return bytes(buf)
+
+
 def send_art(link, rgb565: bytes):
     strip = 25
     row_bytes = ART * 2
@@ -1960,7 +2095,7 @@ def probe_wifi(saved_ip: str | None = None):
 
 
 async def run_session(link, mgr):
-    global _pending_wifi_creds, _pending_mode_sync, _pending_video_path
+    global _pending_wifi_creds, _pending_mode_sync, _pending_video_path, _pending_ota
     global _pending_weather_refresh, _pending_stock_refresh, _pending_page_recalc, _manual_page, _pending_brightness, _pending_eco_sync
     global _cached_weather_rgb565, _cached_weather_info, _cached_weather_city, _cached_weather_ts
     global _cached_stock_pages, _cached_stock_quotes, _cached_stock_key, _cached_stock_ts
@@ -2161,6 +2296,7 @@ async def run_session(link, mgr):
         do_stock_refresh = False
         do_page_recalc = False
         new_bright = None
+        ota_req = None
         with _state_lock:
             if _pending_wifi_creds is not None:
                 creds = _pending_wifi_creds
@@ -2186,6 +2322,9 @@ async def run_session(link, mgr):
             if _pending_brightness is not None:
                 new_bright = _pending_brightness
                 _pending_brightness = None
+            if _pending_ota is not None:
+                ota_req = _pending_ota
+                _pending_ota = None
             cur_mode = _display_mode
             cur_switch_mode = _switch_mode
             cur_manual_page = _manual_page
@@ -2221,6 +2360,25 @@ async def run_session(link, mgr):
             send_packet(link, 12, bytes([1 if cur_mode == "video" else 0]))
             if cur_mode == "cd":
                 last = None  # re-send current Spotify album art
+
+        if ota_req is not None:
+            fw_bytes, fw_label, progress_cb = ota_req
+            log.info("Starting ESP32 OTA update (%s, %d bytes)", fw_label, len(fw_bytes))
+            set_status(f"Updating ESP32 ({link.label})...", connected=True)
+            ok, code, msg = await asyncio.to_thread(send_ota_firmware, link, fw_bytes, progress_cb)
+            if progress_cb is not None:
+                try:
+                    progress_cb(len(fw_bytes) if ok else 0, len(fw_bytes), "done" if ok else "error", msg)
+                except Exception:
+                    pass
+            if ok:
+                log.info("OTA completed (%s), waiting for ESP32 reboot", fw_label)
+                set_status("ESP32 updated! Reconnecting...", connected=False)
+                await asyncio.sleep(0.25)
+                raise TransportError("OTA reboot")
+            log.warning("OTA failed (%s): %s", code, msg)
+            next_ping = time.time() + 10.0
+            _refresh_status(last_sent_page or "usage")
 
         now = time.time()
         if now >= next_ping:
@@ -2383,6 +2541,7 @@ async def run_session(link, mgr):
 
 
 async def worker_main(fixed_target: str | None):
+    global _esp_connected, _esp_conn_label
     mgr = await Manager.request_async()
     waiting_logged = False
     while not _stop_event.is_set():
@@ -2413,15 +2572,24 @@ async def worker_main(fixed_target: str | None):
             continue
 
         waiting_logged = False
+        with _state_lock:
+            _esp_connected = True
+            _esp_conn_label = link.label
         set_status(f"Connected ({link.label})", connected=True)
         try:
             await run_session(link, mgr)
         except TransportError as e:
-            set_status(f"Disconnected ({link.label}), reconnecting...", connected=False)
+            if "OTA reboot" in str(e):
+                set_status("ESP32 updated! Reconnecting...", connected=False)
+            else:
+                set_status(f"Disconnected ({link.label}), reconnecting...", connected=False)
             log.warning("Disconnected: %s", e)
         except Exception as e:
             log.exception("Worker error: %s", e)
         finally:
+            with _state_lock:
+                _esp_connected = False
+                _esp_conn_label = ""
             link.close()
         await asyncio.sleep(2)
 
@@ -2862,6 +3030,217 @@ def open_video_picker():
     threading.Thread(target=_ui, daemon=True).start()
 
 
+def open_ota_dialog(source: str = "github"):
+    global _ota_win_open, _pending_ota
+    with _state_lock:
+        if _ota_win_open:
+            return
+        connected = _esp_connected
+        conn_label = _esp_conn_label
+        _ota_win_open = True
+
+    if not connected:
+        with _state_lock:
+            _ota_win_open = False
+
+        def _warn_offline():
+            try:
+                r = tk.Tk()
+                r.withdraw()
+                r.attributes("-topmost", True)
+                messagebox.showwarning(
+                    "尚未連線",
+                    "目前尚未連線到 ESP32，請先透過 Wi-Fi 或 USB 連線後再執行更新。",
+                    parent=r,
+                )
+                r.destroy()
+            except Exception:
+                pass
+
+        threading.Thread(target=_warn_offline, daemon=True).start()
+        return
+
+    def _ui():
+        global _ota_win_open, _pending_ota
+        try:
+            root = tk.Tk()
+            root.title("ESP32 一鍵韌體更新（保留所有設定）")
+            root.resizable(False, False)
+            root.attributes("-topmost", True)
+
+            prog_lock = threading.Lock()
+            prog = {
+                "phase": "init",
+                "pct": 0.0,
+                "status": "準備中...",
+                "detail": "",
+                "color": "#2563EB",
+                "ask": None,  # (tag, url, size) when waiting for user confirmation
+                "closed": False,
+            }
+
+            def update_prog(done: int, total: int, phase: str, msg: str):
+                pct = (done * 100.0 / total) if total > 0 else 0.0
+                col = "#16A34A" if phase == "done" else ("#DC2626" if phase == "error" else "#2563EB")
+                with prog_lock:
+                    prog["phase"] = phase
+                    prog["pct"] = max(0.0, min(100.0, pct))
+                    prog["status"] = msg
+                    prog["color"] = col
+                    if total > 0 and phase in ("download", "progress"):
+                        prog["detail"] = f"{done / 1024:.0f} / {total / 1024:.0f} KB ({prog['pct']:.0f}%)"
+                    elif phase in ("done", "error"):
+                        prog["detail"] = ""
+
+            if source == "file":
+                root.withdraw()
+                path = filedialog.askopenfilename(
+                    parent=root,
+                    title=f"選擇 ESP32 韌體檔（{OTA_ASSET_NAME}）",
+                    filetypes=[("ESP32 Firmware BIN", "*.bin"), ("All files", "*.*")],
+                )
+                if not path:
+                    root.destroy()
+                    return
+                try:
+                    with open(path, "rb") as f:
+                        fw_bytes = f.read()
+                except Exception as e:
+                    messagebox.showerror("讀取失敗", f"無法讀取韌體檔案：\n{e}", parent=root)
+                    root.destroy()
+                    return
+                ok, err = validate_ota_firmware(fw_bytes)
+                if not ok:
+                    messagebox.showerror("韌體檔案無效", err, parent=root)
+                    root.destroy()
+                    return
+                fw_label = os.path.basename(path)
+                update_prog(0, len(fw_bytes), "flashing", f"準備透過 {conn_label} 寫入 {fw_label}...")
+                with _state_lock:
+                    _pending_ota = (fw_bytes, fw_label, update_prog)
+                root.deiconify()
+            else:
+                update_prog(0, 0, "checking", "正在向 GitHub 查詢最新版本...")
+
+                def _gh_fetch_worker():
+                    rel = fetch_latest_github_ota()
+                    with prog_lock:
+                        if prog["closed"]:
+                            return
+                        if not rel:
+                            prog["phase"] = "error"
+                            prog["color"] = "#DC2626"
+                            prog["status"] = f"無法從 GitHub 取得 {OTA_ASSET_NAME}，請確認網路或改選本機 .bin 檔。"
+                        else:
+                            prog["ask"] = rel
+                            prog["phase"] = "confirm"
+                            prog["status"] = f"找到最新版 {rel[0]}，等待確認..."
+
+                threading.Thread(target=_gh_fetch_worker, daemon=True).start()
+
+            frm = tk.Frame(root, padx=16, pady=12)
+            frm.pack(fill="both", expand=True)
+
+            lbl_conn = tk.Label(frm, text=f"連線方式：{conn_label}（Wi-Fi 與設定皆會保留）", anchor="w")
+            lbl_conn.pack(fill="x")
+
+            lbl_status = tk.Label(frm, text="", anchor="w", justify="left", wraplength=340, pady=6)
+            lbl_status.pack(fill="x")
+
+            cv = tk.Canvas(frm, width=340, height=16, bg="#E5E7EB", highlightthickness=1, highlightbackground="#CBD5E1")
+            cv.pack(fill="x", pady=(2, 4))
+            bar_rect = cv.create_rectangle(0, 0, 0, 16, fill="#2563EB", width=0)
+
+            lbl_detail = tk.Label(frm, text="", anchor="w", fg="#555555")
+            lbl_detail.pack(fill="x")
+
+            btn_close = tk.Button(frm, text="取消", width=10)
+            btn_close.pack(anchor="e", pady=(8, 0))
+
+            def on_close():
+                with prog_lock:
+                    if prog["phase"] == "flashing":
+                        return
+                    prog["closed"] = True
+                root.destroy()
+
+            btn_close.configure(command=on_close)
+            root.protocol("WM_DELETE_WINDOW", on_close)
+
+            def _gh_download_and_queue(tag: str, dl_url: str, size: int):
+                try:
+                    update_prog(0, size, "download", f"正在下載 {tag} ({OTA_ASSET_NAME})...")
+                    fw_bytes = download_ota_bytes(
+                        dl_url,
+                        progress_cb=lambda d, tot: update_prog(d, tot, "download", f"正在下載 {tag} ({OTA_ASSET_NAME})..."),
+                    )
+                    with prog_lock:
+                        if prog["closed"]:
+                            return
+                    ok, err = validate_ota_firmware(fw_bytes)
+                    if not ok:
+                        update_prog(0, 0, "error", err)
+                        return
+                    update_prog(0, len(fw_bytes), "flashing", f"下載完成，正在透過 {conn_label} 寫入 ESP32...")
+                    with _state_lock:
+                        _pending_ota = (fw_bytes, f"{tag} ({OTA_ASSET_NAME})", update_prog)
+                except Exception as e:
+                    update_prog(0, 0, "error", f"下載或更新失敗：{e}")
+
+            def _poll():
+                ask_info = None
+                with prog_lock:
+                    if prog["closed"]:
+                        return
+                    phase = prog["phase"]
+                    pct = prog["pct"]
+                    status = prog["status"]
+                    detail = prog["detail"]
+                    color = prog["color"]
+                    if prog["ask"] is not None:
+                        ask_info = prog["ask"]
+                        prog["ask"] = None
+
+                lbl_status.configure(text=status)
+                lbl_detail.configure(text=detail)
+                cv.coords(bar_rect, 0, 0, int(340 * pct / 100.0), 16)
+                cv.itemconfigure(bar_rect, fill=color)
+                if phase == "flashing":
+                    btn_close.configure(state="disabled", text="寫入中...")
+                elif phase in ("done", "error"):
+                    btn_close.configure(state="normal", text="關閉")
+                else:
+                    btn_close.configure(state="normal", text="取消")
+
+                if ask_info is not None:
+                    tag, dl_url, size = ask_info
+                    size_mb = size / (1024.0 * 1024.0) if size > 0 else 1.4
+                    yes = messagebox.askyesno(
+                        "確認無線 / USB 更新",
+                        f"偵測到最新版 {tag}（{OTA_ASSET_NAME}，約 {size_mb:.2f} MB）。\n\n"
+                        f"是否立即透過 {conn_label} 更新 ESP32？\n（所有 Wi-Fi、亮度與省電設定皆會保留）",
+                        parent=root,
+                    )
+                    if not yes:
+                        on_close()
+                        return
+                    threading.Thread(
+                        target=_gh_download_and_queue,
+                        args=(tag, dl_url, size),
+                        daemon=True,
+                    ).start()
+
+                root.after(80, _poll)
+
+            root.after(80, _poll)
+            root.mainloop()
+        finally:
+            with _state_lock:
+                _ota_win_open = False
+
+    threading.Thread(target=_ui, daemon=True).start()
+
+
 def run_tray(fixed_target: str | None):
     global _tray_icon, _display_mode, _video_path, _brightness
     global _switch_mode, _manual_page, _carousel_enabled, _carousel_interval, _carousel_pages, _weather_city, _stock_symbols
@@ -3093,6 +3472,11 @@ def run_tray(fixed_target: str | None):
         pystray.MenuItem("選擇影片 / GIF...", lambda icon, item: open_video_picker()),
     )
 
+    ota_menu = pystray.Menu(
+        pystray.MenuItem("檢查並無線更新 (GitHub 最新版)", lambda icon, item: open_ota_dialog("github")),
+        pystray.MenuItem("選擇本機韌體檔更新 (.bin)...", lambda icon, item: open_ota_dialog("file")),
+    )
+
     menu = pystray.Menu(
         pystray.MenuItem(lambda item: _status_text, None, enabled=False),
         pystray.Menu.SEPARATOR,
@@ -3106,6 +3490,7 @@ def run_tray(fixed_target: str | None):
         pystray.MenuItem("立即更新行情", on_refresh_stocks),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("設定 ESP32 Wi-Fi...", lambda icon, item: open_wifi_dialog()),
+        pystray.MenuItem("更新 ESP32 韌體 (不掉設定)", ota_menu),
         pystray.MenuItem("開啟紀錄檔", on_open_log),
         pystray.MenuItem("結束", on_quit),
     )

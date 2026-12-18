@@ -22,9 +22,11 @@
 //   tipo 14: franja de pantalla clima: uint16 y, uint16 h, LCD_WIDTH * h * 2 bytes RGB565 LE
 //   tipo 15: brillo de pantalla, 1 byte (12..255, se guarda en NVS)
 //   tipo 19: ahorro de energia, 6 bytes (mode, ecoBrightCap, dimSec u16 LE, offSec u16 LE)
+//   tipo 20/21/22: actualizacion OTA de firmware (begin/chunk/end, conserva NVS)
 //
 // Protocolo ESP32 -> PC (1 byte):
 //   0x06: ACK
+//   0x15: NACK (o Vol+ cuando no hay OTA activo)
 //   0x11: Anterior (Previous)
 //   0x12: Reproducir / Pausar (Play/Pause)
 //   0x13: Siguiente (Next)
@@ -41,6 +43,7 @@
 #include <esp_wifi.h>
 #include <WiFiUdp.h>
 #include <Preferences.h>
+#include <Update.h>
 #define XPOWERS_CHIP_AXP2101
 #include <XPowersLib.h>
 #include "TouchDrvCST.hpp"
@@ -193,6 +196,15 @@ static bool pcTimedOut = false;
 static uint32_t lastPwrPollMs = 0;
 static wifi_ps_type_t appliedWifiPs = WIFI_PS_NONE;
 static uint32_t appliedCpuMhz = 240;
+
+// OTA por protocolo existente (USB o Wi-Fi TCP, conserva NVS)
+#define OTA_MAX_CHUNK 4096
+static uint8_t otaBuf[OTA_MAX_CHUNK];
+static bool otaActive = false;
+static uint32_t otaTotal = 0;
+static uint32_t otaWritten = 0;
+static int otaLastPct = -1;
+static uint32_t otaLastRxMs = 0;
 
 // Pipeline de flush asincrono en Core 0
 static SemaphoreHandle_t semFlushStart = nullptr;
@@ -391,9 +403,8 @@ static void drawBatteryBadge() {
   int16_t x1, y1; uint16_t tw, th;
   gfx->getTextBounds(label.c_str(), 0, 0, &x1, &y1, &tw, &th);
 
-  int boltW = batChg ? 11 : 0;  // 8px rayo + 3px espacio
   int batW = 26;                // cuerpo 24px + borne 2px
-  int innerW = boltW + batW + 5 + (int)tw;
+  int innerW = batW + 5 + (int)tw;
 
   bool useShadow = (activePage == PAGE_MUSIC || activePage == PAGE_WEATHER);
   uint16_t outlineCol = RGB565_WHITE;
@@ -402,17 +413,6 @@ static void drawBatteryBadge() {
   uint16_t txtCol = RGB565_WHITE;
 
   int cx = CENTER - innerW / 2;
-  if (batChg) {
-    int bx = cx;
-    int by = 13;
-    if (useShadow) {
-      gfx->fillTriangle(bx + 6, by + 1, bx + 1, by + 7, bx + 5, by + 7, 0x0000);
-      gfx->fillTriangle(bx + 4, by + 6, bx + 9, by + 6, bx + 3, by + 13, 0x0000);
-    }
-    gfx->fillTriangle(bx + 5, by, bx, by + 6, bx + 4, by + 6, boltCol);
-    gfx->fillTriangle(bx + 3, by + 5, bx + 8, by + 5, bx + 2, by + 12, boltCol);
-    cx += boltW;
-  }
 
   if (useShadow) {
     gfx->drawRoundRect(cx + 1, 15, 24, 12, 2, 0x0000);
@@ -425,6 +425,20 @@ static void drawBatteryBadge() {
     int fillW = (20 * batPct) / 100;
     if (fillW < 2) fillW = 2;
     gfx->fillRect(cx + 2, 16, fillW, 8, fillCol);
+  }
+
+  if (batChg) {
+    int bx = cx + 8;
+    int by = 13;
+    for (int dy = -1; dy <= 1; dy++) {
+      for (int dx = -1; dx <= 1; dx++) {
+        if (dx == 0 && dy == 0) continue;
+        gfx->fillTriangle(bx + 5 + dx, by + dy, bx + dx, by + 7 + dy, bx + 4 + dx, by + 7 + dy, RGB565_BLACK);
+        gfx->fillTriangle(bx + 4 + dx, by + 6 + dy, bx + 8 + dx, by + 6 + dy, bx + 3 + dx, by + 13 + dy, RGB565_BLACK);
+      }
+    }
+    gfx->fillTriangle(bx + 5, by, bx, by + 7, bx + 4, by + 7, boltCol);
+    gfx->fillTriangle(bx + 4, by + 6, bx + 8, by + 6, bx + 3, by + 13, boltCol);
   }
 
   if (useShadow) {
@@ -717,6 +731,26 @@ static void stockScreen() {
   submitFlush(gfx);
 }
 
+static void drawOtaScreen(int pct, const char *subtitle) {
+  waitFlush();
+  gfx = gfx0;
+  gfx0->fillScreen(RGB565_BLACK);
+  gfx0->setFont(u8g2_font_helvB18_tr);
+  gfx0->setTextSize(1);
+  drawCentered("Firmware Update", 165, RGB565_WHITE, 340);
+
+  int p = constrain(pct, 0, 100);
+  gfx0->drawRoundRect(78, 206, 310, 22, 8, RGB565_WHITE);
+  int fw = (302 * p) / 100;
+  if (fw > 2) gfx0->fillRoundRect(82, 210, fw, 14, 5, 0x07E0);
+
+  String ps = String(p) + "%";
+  drawCentered(ps, 268, RGB565_WHITE, 200);
+  gfx0->setFont(u8g2_font_helvB14_tr);
+  drawCentered(String(subtitle), 310, 0xBDF7, 340);
+  gfx0->flush();
+}
+
 static void renderActivePage() {
   if (activePage == PAGE_MUSIC) {
     waitFlush();
@@ -739,7 +773,7 @@ static void sendCtrlCmd(uint8_t cmd);
 static void applyWifiPowerSave() {
   if (!wifiConfigured || WiFi.getMode() == WIFI_OFF) return;
   wifi_ps_type_t ps = WIFI_PS_NONE;
-  if (ecoActive || screenOff) {
+  if (!otaActive && (ecoActive || screenOff)) {
     ps = (pcTimedOut || !wifiClient.connected()) ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM;
   }
   if (ps != appliedWifiPs) {
@@ -749,7 +783,7 @@ static void applyWifiPowerSave() {
 }
 
 static void applyCpuFreq() {
-  uint32_t targetMhz = (screenOff || ecoActive) ? 80 : 240;
+  uint32_t targetMhz = (!otaActive && (screenOff || ecoActive)) ? 80 : 240;
   if (targetMhz != appliedCpuMhz) {
     waitFlush();
     setCpuFrequencyMhz(targetMhz);
@@ -1404,6 +1438,106 @@ static void handleStream(Stream *link) {
     updatePowerState(true);
     powerUpdated = true;
     if (screenOff) sendCtrlCmd(CMD_SCREEN_OFF);
+  } else if (type == 20 && len == 36) {
+    uint8_t ob[36];
+    if (!readN(link, ob, 36)) return;
+    uint32_t totalSize = ob[0] | ((uint32_t)ob[1] << 8) | ((uint32_t)ob[2] << 16) | ((uint32_t)ob[3] << 24);
+    char md5Str[33];
+    memcpy(md5Str, ob + 4, 32);
+    md5Str[32] = 0;
+
+    manualScreenOff = false;
+    disconnectScreenOff = false;
+    dimStage = 0;
+    screenOff = false;
+    lastInteractMs = millis();
+    waitFlush();
+    if (appliedCpuMhz != 240) {
+      setCpuFrequencyMhz(240);
+      appliedCpuMhz = 240;
+    }
+    if (wifiConfigured && WiFi.getMode() != WIFI_OFF && appliedWifiPs != WIFI_PS_NONE) {
+      WiFi.setSleep(WIFI_PS_NONE);
+      appliedWifiPs = WIFI_PS_NONE;
+    }
+    uint8_t br = max((uint8_t)120, curBrightness);
+    panel->setBrightness(br);
+    appliedBrightness = br;
+
+    if (otaActive) {
+      Update.abort();
+      otaActive = false;
+    }
+    bool ok = (totalSize >= 65536UL && totalSize <= 3145728UL) && Update.begin(totalSize, U_FLASH);
+    if (ok) {
+      Update.setMD5(md5Str);
+      otaActive = true;
+      otaTotal = totalSize;
+      otaWritten = 0;
+      otaLastPct = 0;
+      otaLastRxMs = millis();
+      drawOtaScreen(0, "Updating... Keep power on");
+      link->write(0x06);
+    } else {
+      otaActive = false;
+      link->write(0x15);
+      updatePowerState(true);
+    }
+    powerUpdated = true;
+  } else if (type == 21 && len > 4 && len <= 4 + OTA_MAX_CHUNK) {
+    uint8_t oh[4];
+    if (!readN(link, oh, 4)) return;
+    uint32_t offset = oh[0] | ((uint32_t)oh[1] << 8) | ((uint32_t)oh[2] << 16) | ((uint32_t)oh[3] << 24);
+    uint32_t chunkLen = len - 4;
+    if (!readN(link, otaBuf, chunkLen)) return;
+    if (!otaActive || offset != otaWritten) {
+      if (otaActive) {
+        Update.abort();
+        otaActive = false;
+        renderActivePage();
+        updatePowerState(true);
+      }
+      link->write(0x15);
+    } else {
+      waitFlush();
+      size_t w = Update.write(otaBuf, chunkLen);
+      if (w != chunkLen) {
+        Update.abort();
+        otaActive = false;
+        renderActivePage();
+        updatePowerState(true);
+        link->write(0x15);
+      } else {
+        otaWritten += (uint32_t)w;
+        otaLastRxMs = millis();
+        int pct = (otaTotal > 0) ? (int)(((uint64_t)otaWritten * 100ULL) / otaTotal) : 0;
+        if (pct != otaLastPct && (pct - otaLastPct >= 2 || pct >= 100)) {
+          otaLastPct = pct;
+          drawOtaScreen(pct, "Updating... Keep power on");
+        }
+        link->write(0x06);
+      }
+    }
+    powerUpdated = true;
+  } else if (type == 22 && len == 0) {
+    if (otaActive && otaWritten == otaTotal && Update.end(true)) {
+      otaActive = false;
+      drawOtaScreen(100, "Done! Rebooting...");
+      link->write(0x06);
+      Serial.flush();
+      if (wifiClient && wifiClient.connected()) wifiClient.flush();
+      delay(350);
+      ESP.restart();
+    } else {
+      if (otaActive) {
+        Update.abort();
+        otaActive = false;
+        renderActivePage();
+        updatePowerState(true);
+      }
+      link->write(0x15);
+    }
+    powerUpdated = true;
   } else {
     uint8_t d;
     while (len-- && readN(link, &d, 1)) {}
@@ -1520,6 +1654,17 @@ void loop() {
   }
   if (wifiClient && wifiClient.connected() && wifiClient.available() >= 1) {
     handleStream(&wifiClient);
+    return;
+  }
+
+  if (otaActive) {
+    if (millis() - otaLastRxMs > 15000UL) {
+      Update.abort();
+      otaActive = false;
+      renderActivePage();
+      updatePowerState(true);
+    }
+    delay(1);
     return;
   }
 
