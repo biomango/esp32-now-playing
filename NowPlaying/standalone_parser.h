@@ -133,7 +133,7 @@ static inline uint32_t stUtf8Next(const char *s, size_t *pos) {
 }
 
 static inline void stUrlEncode(const char *src, char *dst, size_t cap) {
-  static const char HEX[] = "0123456789ABCDEF";
+  static const char kHexDigits[] = "0123456789ABCDEF";
   size_t out = 0;
   for (size_t i = 0; src && src[i] != '\0'; i++) {
     uint8_t c = (uint8_t)src[i];
@@ -146,8 +146,8 @@ static inline void stUrlEncode(const char *src, char *dst, size_t cap) {
     } else {
       if (out + 3 >= cap) break;
       dst[out++] = '%';
-      dst[out++] = HEX[(c >> 4) & 0x0F];
-      dst[out++] = HEX[c & 0x0F];
+      dst[out++] = kHexDigits[(c >> 4) & 0x0F];
+      dst[out++] = kHexDigits[c & 0x0F];
     }
   }
   if (cap) dst[out] = '\0';
@@ -709,7 +709,7 @@ static inline bool stParseYahooChartJson(const char *json, StQuoteData &out) {
 }
 
 static inline void stLocalizeTwCity(const char *raw, char *out, size_t cap) {
-  static const struct { const char *en; const char *zh; } MAP[] = {
+  static const struct { const char *en; const char *zh; } kCityMap[] = {
     {"taipei", "台北市"},
     {"new taipei", "新北市"},
     {"xinbei", "新北市"},
@@ -745,9 +745,9 @@ static inline void stLocalizeTwCity(const char *raw, char *out, size_t cap) {
     low[n - 7] = '\0';
     n -= 7;
   }
-  for (size_t i = 0; i < sizeof(MAP) / sizeof(MAP[0]); i++) {
-    if (strcmp(low, MAP[i].en) == 0) {
-      stCopyCStr(out, cap, MAP[i].zh);
+  for (size_t i = 0; i < sizeof(kCityMap) / sizeof(kCityMap[0]); i++) {
+    if (strcmp(low, kCityMap[i].en) == 0) {
+      stCopyCStr(out, cap, kCityMap[i].zh);
       return;
     }
   }
