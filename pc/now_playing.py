@@ -151,6 +151,7 @@ _pending_stock_refresh = False
 _pending_page_recalc = False
 _pending_brightness: int | None = None
 _pending_eco_sync = False
+_pending_standalone_sync = False
 _pending_ota: tuple[bytes, str, object] | None = None
 _settings_win_open = False
 _ota_win_open = False
@@ -356,6 +357,51 @@ def pack_eco_config(mode: str, bright_pct: int, dim_sec: int, off_sec: int) -> b
     if ds > 0 and os_ > 0 and ds >= os_:
         ds = os_ - 1
     return struct.pack("<BBHH", m, b, ds, os_)
+
+
+def _st_clean(val: object) -> str:
+    return str(val or "").replace("|", " ").replace("\r", " ").replace("\n", " ").strip()
+
+
+def pack_standalone_config(
+    loc: tuple[float, float, str] | None,
+    carousel_on: bool,
+    carousel_sec: int,
+    stock_symbols: list[str],
+) -> bytes:
+    try:
+        offset_obj = datetime.now().astimezone().utcoffset()
+        utc_off = int(offset_obj.total_seconds()) if offset_obj is not None else 28800
+    except Exception:
+        utc_off = 28800
+    utc_off = max(-43200, min(50400, utc_off))
+
+    if loc is not None:
+        lat, lon, city = loc
+        lat_s = f"{float(lat):.4f}"
+        lon_s = f"{float(lon):.4f}"
+        city_s = _st_clean(city)
+    else:
+        lat_s = ""
+        lon_s = ""
+        city_s = ""
+
+    car_en = 1 if carousel_on else 0
+    car_sec = normalize_carousel_interval(carousel_sec)
+
+    lines = [
+        "V1",
+        f"LOC|{lat_s}|{lon_s}|{utc_off}|{city_s}",
+        f"CAR|{car_en}|{car_sec}",
+    ]
+    for raw_sym in normalize_stock_symbols(stock_symbols)[:MAX_STOCK_SYMBOLS]:
+        disp, mkt, cands = resolve_stock_spec(raw_sym)
+        yf_sym = _resolved_yf_sym.get(raw_sym) or (cands[0] if cands else raw_sym)
+        name = STOCK_NAMES_ZH.get(raw_sym) or STOCK_NAMES_ZH.get(disp) or disp
+        lines.append(
+            f"STK|{_st_clean(disp)}|{_st_clean(mkt)}|{_st_clean(yf_sym)}|{_st_clean(name)}"
+        )
+    return "\n".join(lines).encode("utf-8")
 
 
 def persist_settings():
@@ -2096,7 +2142,7 @@ def probe_wifi(saved_ip: str | None = None):
 
 async def run_session(link, mgr):
     global _pending_wifi_creds, _pending_mode_sync, _pending_video_path, _pending_ota
-    global _pending_weather_refresh, _pending_stock_refresh, _pending_page_recalc, _manual_page, _pending_brightness, _pending_eco_sync
+    global _pending_weather_refresh, _pending_stock_refresh, _pending_page_recalc, _manual_page, _pending_brightness, _pending_eco_sync, _pending_standalone_sync
     global _cached_weather_rgb565, _cached_weather_info, _cached_weather_city, _cached_weather_ts
     global _cached_stock_pages, _cached_stock_quotes, _cached_stock_key, _cached_stock_ts
 
@@ -2113,6 +2159,7 @@ async def run_session(link, mgr):
     cached_active = "@ACTIVE|0|AI Idle"
     last_sent_panel = None
     last_sent_page = None
+    last_sent_standalone: bytes | None = None
     stock_sub_idx = 0
     last_sent_stock_sub = -1
     next_stock_sub_at = 0.0
@@ -2122,22 +2169,40 @@ async def run_session(link, mgr):
     deferred_page_recalc = False
     scheduler = PageScheduler()
 
+    def sync_standalone_cfg(city_key: str, car_on: bool, car_sec: int, stocks: list[str], force_log: bool = False):
+        nonlocal last_sent_standalone
+        loc_val = _loc_cache["val"] if _loc_cache.get("key") == city_key.strip() else None
+        payload = pack_standalone_config(loc_val, car_on, car_sec, stocks)
+        if payload == last_sent_standalone:
+            return
+        if len(payload) > 2048:
+            log.warning("Standalone config too large (%d bytes), skipping sync", len(payload))
+            return
+        if send_packet(link, 23, payload):
+            last_sent_standalone = payload
+            if force_log or loc_val is not None:
+                log.info("Synced standalone Wi-Fi config (%d bytes, %d stocks)", len(payload), len(stocks))
+
     with _state_lock:
         init_mode = _display_mode
         init_vid = _video_path
         init_city = _weather_city
         init_stocks = list(_stock_symbols)
+        init_car_on = _carousel_enabled
+        init_car_sec = _carousel_interval
         init_brightness = _brightness
         init_eco = (_eco_mode, _eco_brightness, _eco_dim_sec, _eco_off_sec)
         _pending_page_recalc = False
         _pending_brightness = None
         _pending_eco_sync = False
+        _pending_standalone_sync = False
 
     if init_mode == "video" and init_vid and os.path.isfile(init_vid):
         await asyncio.to_thread(send_video, link, init_vid)
     send_packet(link, 12, bytes([1 if init_mode == "video" else 0]))
     send_packet(link, 15, bytes([brightness_to_u8(init_brightness)]))
     send_packet(link, 19, pack_eco_config(*init_eco))
+    sync_standalone_cfg(init_city, init_car_on, init_car_sec, init_stocks, force_log=True)
 
     if isinstance(link, SerialTransport):
         cfg = load_config()
@@ -2292,6 +2357,7 @@ async def run_session(link, mgr):
         new_vid = None
         sync_mode = False
         sync_eco = False
+        sync_standalone = False
         do_weather_refresh = False
         do_stock_refresh = False
         do_page_recalc = False
@@ -2310,6 +2376,9 @@ async def run_session(link, mgr):
             if _pending_eco_sync:
                 sync_eco = True
                 _pending_eco_sync = False
+            if _pending_standalone_sync:
+                sync_standalone = True
+                _pending_standalone_sync = False
             if _pending_weather_refresh:
                 do_weather_refresh = True
                 _pending_weather_refresh = False
@@ -2345,6 +2414,9 @@ async def run_session(link, mgr):
 
         if sync_eco:
             send_packet(link, 19, pack_eco_config(*cur_eco))
+
+        if sync_standalone:
+            sync_standalone_cfg(cur_city, cur_carousel_on, cur_carousel_sec, cur_stocks, force_log=True)
 
         if creds is not None:
             ssid, pw = creds
@@ -2406,6 +2478,7 @@ async def run_session(link, mgr):
                 _cached_weather_ts = time.time()
                 next_weather = _cached_weather_ts + WEATHER_EVERY
                 await asyncio.to_thread(send_weather, link, rgb)
+                sync_standalone_cfg(cur_city, cur_carousel_on, cur_carousel_sec, cur_stocks)
                 log.info("Weather updated: %s %s°C %s", w["city"], w["temp"], w["desc"])
                 if last_sent_page == "weather":
                     _refresh_status("weather")
@@ -2424,6 +2497,7 @@ async def run_session(link, mgr):
                 stock_sub_idx = 0
             await asyncio.to_thread(send_stock, link, pages[stock_sub_idx], stock_sub_idx, len(pages))
             last_sent_stock_sub = stock_sub_idx
+            sync_standalone_cfg(cur_city, cur_carousel_on, cur_carousel_sec, cur_stocks)
             log.info("Stocks updated: %d symbols (%d pages)", len(quotes), len(pages))
             if last_sent_page == "stock":
                 _refresh_status("stock")
@@ -2843,7 +2917,7 @@ def open_settings_dialog():
                 global _switch_mode, _manual_page, _carousel_enabled
                 global _carousel_interval, _carousel_pages, _weather_city, _stock_symbols
                 global _brightness, _pending_page_recalc, _pending_weather_refresh, _pending_stock_refresh, _pending_brightness
-                global _eco_mode, _eco_brightness, _eco_dim_sec, _eco_off_sec, _pending_eco_sync
+                global _eco_mode, _eco_brightness, _eco_dim_sec, _eco_off_sec, _pending_eco_sync, _pending_standalone_sync
 
                 try:
                     sec = int(sec_var.get().strip())
@@ -2912,6 +2986,7 @@ def open_settings_dialog():
                     _eco_dim_sec = eco_dim
                     _eco_off_sec = eco_off
                     _pending_eco_sync = True
+                    _pending_standalone_sync = True
                     _pending_page_recalc = True
                     if refresh_wx or city_changed:
                         _pending_weather_refresh = True
@@ -3285,18 +3360,20 @@ def run_tray(fixed_target: str | None):
             _tray_icon.update_menu()
 
     def on_toggle_carousel(icon, item):
-        global _carousel_enabled, _pending_page_recalc
+        global _carousel_enabled, _pending_page_recalc, _pending_standalone_sync
         with _state_lock:
             _carousel_enabled = not _carousel_enabled
             _pending_page_recalc = True
+            _pending_standalone_sync = True
         persist_settings()
         icon.update_menu()
 
     def set_carousel_sec(sec: int):
-        global _carousel_interval, _pending_page_recalc
+        global _carousel_interval, _pending_page_recalc, _pending_standalone_sync
         with _state_lock:
             _carousel_interval = sec
             _pending_page_recalc = True
+            _pending_standalone_sync = True
         persist_settings()
         if _tray_icon is not None:
             _tray_icon.update_menu()

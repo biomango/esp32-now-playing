@@ -23,6 +23,7 @@
 //   tipo 15: brillo de pantalla, 1 byte (12..255, se guarda en NVS)
 //   tipo 19: ahorro de energia, 6 bytes (mode, ecoBrightCap, dimSec u16 LE, offSec u16 LE)
 //   tipo 20/21/22: actualizacion OTA de firmware (begin/chunk/end, conserva NVS)
+//   tipo 23: configuracion modo autonomo Wi-Fi (ubicacion, carrusel, acciones; se guarda en NVS)
 //
 // Protocolo ESP32 -> PC (1 byte):
 //   0x06: ACK
@@ -36,18 +37,23 @@
 //   0x1D: Pantalla apagada por ahorro / PWR
 //   0x1E: Pantalla encendida
 #include <math.h>
+#include <time.h>
 #include <Arduino_GFX_Library.h>
 #include <U8g2lib.h>  // solo se usan las fuentes u8g2_font_*
 #include <Wire.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
 #include <WiFiUdp.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
 #include <Preferences.h>
 #include <Update.h>
 #define XPOWERS_CHIP_AXP2101
 #include <XPowersLib.h>
 #include "TouchDrvCST.hpp"
 #include "pin_config.h"
+#include "standalone_zh_font.h"
+#include "standalone_parser.h"
 
 #define ART 200
 #define ART_CENTER 100
@@ -76,6 +82,7 @@
 #define PAGE_MUSIC   1
 #define PAGE_WEATHER 2
 #define PAGE_STOCK   3
+#define PAGE_CLOCK   4
 
 #define CMD_PREV          0x11
 #define CMD_PLAY          0x12
@@ -187,7 +194,7 @@ static bool lowBatForce = false;    // <=20% sin cargar -> true; cargando o >=25
 static bool ecoActive = false;
 static bool manualScreenOff = false;
 static bool disconnectScreenOff = false;
-static bool screenOff = false;
+static volatile bool screenOff = false;
 static uint8_t dimStage = 0;        // 0 = normal, 1 = atenuado, 2 = apagado por inactividad
 static uint8_t appliedBrightness = 255;
 static uint32_t lastInteractMs = 0;
@@ -200,11 +207,41 @@ static uint32_t appliedCpuMhz = 240;
 // OTA por protocolo existente (USB o Wi-Fi TCP, conserva NVS)
 #define OTA_MAX_CHUNK 4096
 static uint8_t otaBuf[OTA_MAX_CHUNK];
-static bool otaActive = false;
+static volatile bool otaActive = false;
 static uint32_t otaTotal = 0;
 static uint32_t otaWritten = 0;
 static int otaLastPct = -1;
 static uint32_t otaLastRxMs = 0;
+
+// Modo autonomo Wi-Fi (reloj + clima + acciones cuando el PC esta apagado)
+#define BOOT_STANDALONE_DELAY_MS 5000UL
+#define PC_STANDALONE_DELAY_MS   15000UL
+#define ST_WEATHER_EVERY_MS      600000UL
+#define ST_STOCK_EVERY_MS        90000UL
+#define ST_HTTP_BUF_SIZE         32768
+
+static bool pcEverConnected = false;
+static volatile bool pcTcpConnected = false;
+static uint32_t wifiConnectedAtMs = 0;
+static volatile bool standaloneActive = false;
+static volatile bool standaloneFetching = false;
+static bool stNtpStarted = false;
+static int32_t stNtpOffset = 28800;
+static bool stIpGeoDone = false;
+static uint8_t stIpGeoFails = 0;
+static uint8_t stStockSubIdx = 0;
+static uint32_t stNextSwitchMs = 0;
+static int stLastClockKey = -1;
+static SemaphoreHandle_t stDataMutex = nullptr;
+static StConfig stCfg;
+static StWeatherData stWeather = {};
+static StQuoteData stQuotes[MAX_ST_STOCKS] = {};
+static volatile bool stWeatherDirty = false;
+static volatile bool stStockDirty = false;
+static volatile bool stForceNetRefresh = false;
+static char *stHttpBuf = nullptr;
+static uint32_t stWeatherNextMs = 0;
+static uint32_t stStockNextMs = 0;
 
 // Pipeline de flush asincrono en Core 0
 static SemaphoreHandle_t semFlushStart = nullptr;
@@ -695,8 +732,950 @@ static void usageScreen() {
   submitFlush(gfx);
 }
 
+static uint16_t rgb888To565(uint8_t r, uint8_t g, uint8_t b) {
+  return (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+}
+
+static const AaGlyph *findAaGlyph(const AaFont &font, uint32_t cp) {
+  int lo = 0, hi = (int)font.count - 1;
+  while (lo <= hi) {
+    int mid = (lo + hi) >> 1;
+    uint32_t m = font.glyphs[mid].cp;
+    if (m == cp) return &font.glyphs[mid];
+    if (m < cp) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return nullptr;
+}
+
+static int measureAaText(const AaFont &font, const char *utf8) {
+  if (!utf8) return 0;
+  int w = 0;
+  size_t pos = 0;
+  while (utf8[pos] != '\0') {
+    uint32_t cp = stUtf8Next(utf8, &pos);
+    const AaGlyph *g = findAaGlyph(font, cp);
+    if (!g) g = findAaGlyph(font, '?');
+    if (g) w += g->advance;
+  }
+  return w;
+}
+
+static void measureAaTextY(const AaFont &font, const char *utf8, int &minY, int &maxY) {
+  minY = 999;
+  maxY = -999;
+  size_t pos = 0;
+  while (utf8 && utf8[pos] != '\0') {
+    uint32_t cp = stUtf8Next(utf8, &pos);
+    const AaGlyph *g = findAaGlyph(font, cp);
+    if (!g) g = findAaGlyph(font, '?');
+    if (g && g->h > 0) {
+      if (g->yOff < minY) minY = g->yOff;
+      if (g->yOff + (int)g->h > maxY) maxY = g->yOff + (int)g->h;
+    }
+  }
+  if (minY > maxY) {
+    minY = font.ascent / 3;
+    maxY = font.ascent;
+  }
+}
+
+static void fitAaText(const AaFont &font, const char *src, int maxW, char *dst, size_t dstCap) {
+  if (!dstCap) return;
+  if (!src) { dst[0] = '\0'; return; }
+  if (maxW <= 0 || measureAaText(font, src) <= maxW) {
+    stCopyCStr(dst, dstCap, src);
+    return;
+  }
+  int ellW = measureAaText(font, "...");
+  size_t pos = 0, lastGood = 0;
+  int w = 0;
+  while (src[pos] != '\0') {
+    size_t prev = pos;
+    uint32_t cp = stUtf8Next(src, &pos);
+    const AaGlyph *g = findAaGlyph(font, cp);
+    if (!g) g = findAaGlyph(font, '?');
+    int adv = g ? g->advance : 0;
+    if (w + adv + ellW > maxW) break;
+    w += adv;
+    if (pos + 4 <= dstCap) lastGood = pos;
+    else { pos = prev; break; }
+  }
+  if (lastGood == 0) {
+    dst[0] = '\0';
+    return;
+  }
+  memcpy(dst, src, lastGood);
+  memcpy(dst + lastGood, "...", 4);
+}
+
+static void drawAaGlyphMask(uint16_t *fb, const AaFont &font, const AaGlyph *g,
+                            int gx, int gy, uint32_t tr, uint32_t tg, uint32_t tb, bool halfAlpha) {
+  const uint8_t *bmp = font.bitmap + g->offset;
+  int rowBytes = (g->w + 1) >> 1;
+  for (int row = 0; row < g->h; row++) {
+    int py = gy + row;
+    if ((unsigned)py >= (unsigned)LCD_HEIGHT) continue;
+    const uint8_t *srow = bmp + row * rowBytes;
+    uint16_t *drow = fb + py * LCD_WIDTH;
+    for (int col = 0; col < g->w; col++) {
+      int px = gx + col;
+      if ((unsigned)px >= (unsigned)LCD_WIDTH) continue;
+      uint8_t packed = srow[col >> 1];
+      uint8_t a = (col & 1) ? (packed & 0x0F) : (packed >> 4);
+      if (!a) continue;
+      if (halfAlpha) a = (uint8_t)((a * 3) >> 2);
+      if (a) drow[px] = blendTo(drow[px], a, tr, tg, tb);
+    }
+  }
+}
+
+static void drawAaText(const AaFont &font, int x, int yOrigin, const char *utf8,
+                       uint16_t color, bool shadow = false, int maxW = 0) {
+  uint16_t *fb = gfx->getFramebuffer();
+  if (!fb || !utf8 || utf8[0] == '\0') return;
+  char fitBuf[128];
+  const char *s = utf8;
+  if (maxW > 0) {
+    fitAaText(font, utf8, maxW, fitBuf, sizeof(fitBuf));
+    s = fitBuf;
+  }
+  if (shadow) {
+    int sx = x + 1, sy = yOrigin + 2;
+    size_t pos = 0;
+    while (s[pos] != '\0') {
+      uint32_t cp = stUtf8Next(s, &pos);
+      const AaGlyph *g = findAaGlyph(font, cp);
+      if (!g) g = findAaGlyph(font, '?');
+      if (!g) continue;
+      if (g->w > 0 && g->h > 0) drawAaGlyphMask(fb, font, g, sx + g->xOff, sy + g->yOff, 0, 0, 0, true);
+      sx += g->advance;
+    }
+  }
+  uint32_t tr = (color >> 11) & 31;
+  uint32_t tg = (color >> 5) & 63;
+  uint32_t tb = color & 31;
+  int cx = x;
+  size_t pos = 0;
+  while (s[pos] != '\0') {
+    uint32_t cp = stUtf8Next(s, &pos);
+    const AaGlyph *g = findAaGlyph(font, cp);
+    if (!g) g = findAaGlyph(font, '?');
+    if (!g) continue;
+    if (g->w > 0 && g->h > 0) drawAaGlyphMask(fb, font, g, cx + g->xOff, yOrigin + g->yOff, tr, tg, tb, false);
+    cx += g->advance;
+  }
+}
+
+static void drawAaTextCentered(const AaFont &font, int yOrigin, const char *utf8,
+                               uint16_t color, bool shadow = false, int maxW = 360) {
+  char fitBuf[128];
+  fitAaText(font, utf8, maxW, fitBuf, sizeof(fitBuf));
+  int tw = measureAaText(font, fitBuf);
+  int x = (LCD_WIDTH - tw) / 2;
+  drawAaText(font, x, yOrigin, fitBuf, color, shadow, 0);
+}
+
+static void drawAaTextMidX(const AaFont &font, int cx, int yTop, int yBot, const char *utf8,
+                           uint16_t color, bool shadow = false, int maxW = 0) {
+  char fitBuf[128];
+  const char *s = utf8;
+  if (maxW > 0) {
+    fitAaText(font, utf8, maxW, fitBuf, sizeof(fitBuf));
+    s = fitBuf;
+  }
+  int tw = measureAaText(font, s);
+  int minY, maxY;
+  measureAaTextY(font, s, minY, maxY);
+  int yOrigin = (yTop + yBot - (minY + maxY)) / 2;
+  drawAaText(font, cx - tw / 2, yOrigin, s, color, shadow, 0);
+}
+
+static void drawAaTextMidY(const AaFont &font, int x, int yTop, int yBot, const char *utf8,
+                           uint16_t color, bool alignRight = false, bool shadow = false, int maxW = 0) {
+  char fitBuf[128];
+  const char *s = utf8;
+  if (maxW > 0) {
+    fitAaText(font, utf8, maxW, fitBuf, sizeof(fitBuf));
+    s = fitBuf;
+  }
+  int tw = measureAaText(font, s);
+  int minY, maxY;
+  measureAaTextY(font, s, minY, maxY);
+  int yOrigin = (yTop + yBot - (minY + maxY)) / 2;
+  drawAaText(font, alignRight ? (x - tw) : x, yOrigin, s, color, shadow, 0);
+}
+
+static void blendRoundedRect(uint16_t *fb, int x0, int y0, int x1, int y1, int r,
+                             uint8_t rr, uint8_t gg, uint8_t bb, uint8_t alpha4) {
+  if (!fb) return;
+  uint32_t tr = rr >> 3, tg = gg >> 2, tb = bb >> 3;
+  for (int y = y0; y <= y1; y++) {
+    if ((unsigned)y >= (unsigned)LCD_HEIGHT) continue;
+    int inset = 0;
+    if (y < y0 + r) {
+      int dy = (y0 + r) - y;
+      inset = r - (int)sqrtf((float)max(0, r * r - dy * dy));
+    } else if (y > y1 - r) {
+      int dy = y - (y1 - r);
+      inset = r - (int)sqrtf((float)max(0, r * r - dy * dy));
+    }
+    uint16_t *row = fb + y * LCD_WIDTH;
+    int rx0 = max(0, x0 + inset);
+    int rx1 = min(LCD_WIDTH - 1, x1 - inset);
+    for (int x = rx0; x <= rx1; x++) {
+      row[x] = blendTo(row[x], alpha4, tr, tg, tb);
+    }
+  }
+}
+
+static void drawStandalonePageDots(uint8_t activeDot) {
+  // 3 indicators centered at y=432: active capsule 18x6, inactive 6x6, gap 10px (total 50px)
+  int x = CENTER - 25;
+  for (uint8_t i = 0; i < 3; i++) {
+    if (i == activeDot) {
+      gfx->fillRoundRect(x, 429, 18, 6, 3, RGB565_WHITE);
+      x += 18 + 10;
+    } else {
+      gfx->fillCircle(x + 3, 432, 3, 0x52AA);
+      x += 6 + 10;
+    }
+  }
+}
+
+static void drawStCloud(int cx, int cy, float s, uint16_t col) {
+  int r1 = max(2, (int)lroundf(14.0f * s));
+  int r2 = max(3, (int)lroundf(19.0f * s));
+  int r3 = max(2, (int)lroundf(13.0f * s));
+  gfx->fillCircle(cx - (int)lroundf(15.0f * s), cy - (int)lroundf(1.0f * s), r1, col);
+  gfx->fillCircle(cx - (int)lroundf(2.0f * s), cy - (int)lroundf(9.0f * s), r2, col);
+  gfx->fillCircle(cx + (int)lroundf(14.0f * s), cy - (int)lroundf(1.0f * s), r3, col);
+  int rw = max(8, (int)lroundf(58.0f * s));
+  int rh = max(4, (int)lroundf(19.0f * s));
+  gfx->fillRoundRect(cx - rw / 2, cy - (int)lroundf(2.0f * s), rw, rh, max(2, rh / 2), col);
+}
+
+static void drawStSun(int cx, int cy, float s) {
+  int r = max(4, (int)lroundf(19.0f * s));
+  uint16_t *fb = gfx->getFramebuffer();
+  if (fb) {
+    int gr = (int)lroundf(r * 1.48f);
+    uint32_t tr = 255 >> 3, tg = 210 >> 2, tb = 70 >> 3;
+    for (int dy = -gr; dy <= gr; dy++) {
+      int py = cy + dy;
+      if ((unsigned)py >= (unsigned)LCD_HEIGHT) continue;
+      int hw = (int)sqrtf((float)max(0, gr * gr - dy * dy));
+      uint16_t *row = fb + py * LCD_WIDTH;
+      for (int dx = -hw; dx <= hw; dx++) {
+        int px = cx + dx;
+        if ((unsigned)px >= (unsigned)LCD_WIDTH) continue;
+        row[px] = blendTo(row[px], 4, tr, tg, tb);
+      }
+    }
+  }
+  uint16_t rayCol = rgb888To565(255, 218, 90);
+  int thick = max(1, (int)lroundf(3.0f * s));
+  for (int k = 0; k < 8; k++) {
+    float ang = k * 0.785398163f;
+    int x0 = cx + (int)lroundf(cosf(ang) * r * 1.25f);
+    int y0 = cy + (int)lroundf(sinf(ang) * r * 1.25f);
+    int x1 = cx + (int)lroundf(cosf(ang) * r * 1.68f);
+    int y1 = cy + (int)lroundf(sinf(ang) * r * 1.68f);
+    gfx->drawLine(x0, y0, x1, y1, rayCol);
+    if (thick >= 2) {
+      gfx->drawLine(x0 + 1, y0, x1 + 1, y1, rayCol);
+      gfx->drawLine(x0, y0 + 1, x1, y1 + 1, rayCol);
+    }
+  }
+  gfx->fillCircle(cx, cy, r, rgb888To565(255, 208, 64));
+}
+
+static void drawStMoon(int cx, int cy, float s) {
+  int r = max(4, (int)lroundf(22.0f * s));
+  int cutX = cx + (int)lroundf(r * 0.48f);
+  int cutY = cy - (int)lroundf(r * 0.30f);
+  int cutR = (int)lroundf(r * 0.85f);
+  uint16_t moonCol = rgb888To565(255, 228, 140);
+  uint16_t *fb = gfx->getFramebuffer();
+  if (fb) {
+    for (int dy = -r; dy <= r; dy++) {
+      int py = cy + dy;
+      if ((unsigned)py >= (unsigned)LCD_HEIGHT) continue;
+      uint16_t *row = fb + py * LCD_WIDTH;
+      for (int dx = -r; dx <= r; dx++) {
+        int px = cx + dx;
+        if ((unsigned)px >= (unsigned)LCD_WIDTH) continue;
+        if (dx * dx + dy * dy <= r * r) {
+          int cdx = px - cutX, cdy = py - cutY;
+          if (cdx * cdx + cdy * cdy > cutR * cutR) {
+            row[px] = moonCol;
+          }
+        }
+      }
+    }
+  } else {
+    gfx->fillCircle(cx, cy, r, moonCol);
+  }
+  if (s >= 0.6f) {
+    uint16_t starCol = rgb888To565(255, 245, 200);
+    gfx->fillCircle(cx + (int)lroundf(26 * s), cy - (int)lroundf(18 * s), max(1, (int)lroundf(2.5f * s)), starCol);
+    gfx->fillCircle(cx + (int)lroundf(32 * s), cy - (int)lroundf(2 * s), max(1, (int)lroundf(1.8f * s)), starCol);
+  }
+}
+
+static void drawStandaloneWeatherIcon(int cx, int cy, uint8_t icon, bool isDay, float scale) {
+  uint16_t whiteCloud = rgb888To565(242, 248, 255);
+  uint16_t backCloud = rgb888To565(202, 220, 242);
+  uint16_t stormCloud = rgb888To565(188, 205, 228);
+  uint16_t rainCol = rgb888To565(120, 208, 255);
+  if (icon == ST_ICON_SUN) {
+    if (isDay) drawStSun(cx, cy, scale);
+    else drawStMoon(cx, cy, scale);
+  } else if (icon == ST_ICON_PARTLY) {
+    if (isDay) drawStSun(cx - (int)lroundf(16 * scale), cy - (int)lroundf(14 * scale), scale * 0.72f);
+    else drawStMoon(cx - (int)lroundf(14 * scale), cy - (int)lroundf(12 * scale), scale * 0.72f);
+    drawStCloud(cx + (int)lroundf(6 * scale), cy + (int)lroundf(9 * scale), scale * 0.96f, whiteCloud);
+  } else if (icon == ST_ICON_CLOUD) {
+    drawStCloud(cx - (int)lroundf(9 * scale), cy - (int)lroundf(6 * scale), scale * 0.85f, backCloud);
+    drawStCloud(cx + (int)lroundf(6 * scale), cy + (int)lroundf(8 * scale), scale * 0.98f, whiteCloud);
+  } else if (icon == ST_ICON_FOG) {
+    drawStCloud(cx, cy - (int)lroundf(8 * scale), scale * 0.95f, rgb888To565(224, 236, 248));
+    uint16_t fCol = rgb888To565(206, 222, 240);
+    int fw = max(8, (int)lroundf(66 * scale));
+    int fh = max(2, (int)lroundf(5 * scale));
+    for (int i = 0; i < 3; i++) {
+      gfx->fillRoundRect(cx - fw / 2, cy + (int)lroundf((15 + i * 10) * scale), fw, fh, fh / 2, fCol);
+    }
+  } else if (icon == ST_ICON_DRIZZLE || icon == ST_ICON_RAIN || icon == ST_ICON_HEAVY_RAIN) {
+    drawStCloud(cx, cy - (int)lroundf(10 * scale), scale * 0.96f, icon == ST_ICON_HEAVY_RAIN ? stormCloud : whiteCloud);
+    int drops = (icon == ST_ICON_DRIZZLE) ? 3 : ((icon == ST_ICON_RAIN) ? 4 : 5);
+    int span = (int)lroundf((drops - 1) * 12 * scale);
+    int dl = max(4, (int)lroundf((icon == ST_ICON_DRIZZLE ? 10 : 17) * scale));
+    for (int i = 0; i < drops; i++) {
+      int dx = -span / 2 + (drops > 1 ? (i * span) / (drops - 1) : 0);
+      int rx0 = cx + dx, ry0 = cy + (int)lroundf(15 * scale);
+      int rx1 = rx0 - (int)lroundf(6 * scale), ry1 = ry0 + dl;
+      gfx->drawLine(rx0, ry0, rx1, ry1, rainCol);
+      if (scale >= 0.6f) {
+        gfx->drawLine(rx0 + 1, ry0, rx1 + 1, ry1, rainCol);
+        gfx->drawLine(rx0 + 2, ry0, rx1 + 2, ry1, rainCol);
+      }
+    }
+  } else if (icon == ST_ICON_STORM) {
+    drawStCloud(cx, cy - (int)lroundf(11 * scale), scale * 0.96f, stormCloud);
+    int bx = cx, by = cy + (int)lroundf(10 * scale);
+    uint16_t bCol = rgb888To565(255, 214, 56);
+    gfx->fillTriangle(
+      bx + (int)lroundf(4 * scale), by,
+      bx - (int)lroundf(10 * scale), by + (int)lroundf(18 * scale),
+      bx + (int)lroundf(2 * scale), by + (int)lroundf(18 * scale), bCol);
+    gfx->fillTriangle(
+      bx + (int)lroundf(1 * scale), by + (int)lroundf(14 * scale),
+      bx + (int)lroundf(14 * scale), by + (int)lroundf(14 * scale),
+      bx - (int)lroundf(6 * scale), by + (int)lroundf(36 * scale), bCol);
+    if (scale >= 0.6f) {
+      int rx = (int)lroundf(22 * scale);
+      gfx->drawLine(cx - rx, by + (int)lroundf(6 * scale), cx - rx - 5, by + (int)lroundf(22 * scale), rainCol);
+      gfx->drawLine(cx + rx, by + (int)lroundf(6 * scale), cx + rx - 5, by + (int)lroundf(22 * scale), rainCol);
+    }
+  } else if (icon == ST_ICON_SNOW) {
+    drawStCloud(cx, cy - (int)lroundf(10 * scale), scale * 0.96f, whiteCloud);
+    int sr = max(2, (int)lroundf(3.5f * scale));
+    const int sx[5] = {-20, 0, 20, -10, 10};
+    const int sy[5] = {20, 26, 20, 36, 36};
+    for (int i = 0; i < 5; i++) {
+      gfx->fillCircle(cx + (int)lroundf(sx[i] * scale), cy + (int)lroundf(sy[i] * scale), sr, RGB565_WHITE);
+    }
+  } else {
+    drawStCloud(cx, cy, scale, whiteCloud);
+  }
+}
+
+static void drawWeatherGradientBg(uint16_t *fb, bool isDay, uint8_t icon) {
+  if (!fb) { gfx->fillScreen(RGB565_BLACK); return; }
+  uint8_t cTop[3], cMid[3], cBot[3];
+  if (!isDay) {
+    cTop[0] = 8;  cTop[1] = 14; cTop[2] = 34;
+    cMid[0] = 16; cMid[1] = 30; cMid[2] = 66;
+    cBot[0] = 8;  cBot[1] = 12; cBot[2] = 24;
+  } else if (icon == ST_ICON_SUN || icon == ST_ICON_PARTLY) {
+    cTop[0] = 12; cTop[1] = 48; cTop[2] = 108;
+    cMid[0] = 24; cMid[1] = 82; cMid[2] = 146;
+    cBot[0] = 10; cBot[1] = 32; cBot[2] = 68;
+  } else if (icon == ST_ICON_DRIZZLE || icon == ST_ICON_RAIN || icon == ST_ICON_HEAVY_RAIN || icon == ST_ICON_STORM) {
+    cTop[0] = 12; cTop[1] = 26; cTop[2] = 50;
+    cMid[0] = 24; cMid[1] = 46; cMid[2] = 78;
+    cBot[0] = 10; cBot[1] = 18; cBot[2] = 34;
+  } else if (icon == ST_ICON_SNOW) {
+    cTop[0] = 24; cTop[1] = 52; cTop[2] = 90;
+    cMid[0] = 42; cMid[1] = 78; cMid[2] = 120;
+    cBot[0] = 16; cBot[1] = 32; cBot[2] = 58;
+  } else {
+    cTop[0] = 22; cTop[1] = 38; cTop[2] = 60;
+    cMid[0] = 38; cMid[1] = 58; cMid[2] = 86;
+    cBot[0] = 16; cBot[1] = 24; cBot[2] = 40;
+  }
+
+  for (int y = 0; y < LCD_HEIGHT; y++) {
+    float t = (float)y / (float)(LCD_HEIGHT - 1);
+    float rgb[3];
+    for (int ch = 0; ch < 3; ch++) {
+      if (t <= 0.55f) {
+        float u = t / 0.55f;
+        rgb[ch] = cTop[ch] + (cMid[ch] - cTop[ch]) * u;
+      } else {
+        float u = (t - 0.55f) / 0.45f;
+        rgb[ch] = cMid[ch] + (cBot[ch] - cMid[ch]) * u;
+      }
+    }
+    if (y > 350) {
+      float vt = (float)(y - 350) / 95.0f;
+      if (vt > 1.0f) vt = 1.0f;
+      float k = 0.85f * vt;
+      rgb[0] = rgb[0] * (1.0f - k) + 8.0f * k;
+      rgb[1] = rgb[1] * (1.0f - k) + 12.0f * k;
+      rgb[2] = rgb[2] * (1.0f - k) + 20.0f * k;
+    }
+    uint16_t px = rgb888To565((uint8_t)rgb[0], (uint8_t)rgb[1], (uint8_t)rgb[2]);
+    uint16_t *row = fb + y * LCD_WIDTH;
+    for (int x = 0; x < LCD_WIDTH; x++) row[x] = px;
+  }
+
+  if (!isDay && (icon == ST_ICON_SUN || icon == ST_ICON_PARTLY)) {
+    uint16_t star = rgb888To565(220, 224, 210);
+    gfx->fillCircle(128, 86, 1, star);
+    gfx->fillCircle(342, 74, 2, star);
+    gfx->fillCircle(376, 132, 1, star);
+    gfx->fillCircle(96, 152, 1, star);
+    gfx->fillCircle(318, 186, 1, star);
+  }
+}
+
+static uint8_t stGetStockTotalPages() {
+  uint8_t cnt = 1;
+  if (stDataMutex && xSemaphoreTake(stDataMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    cnt = stCfg.stockCount;
+    xSemaphoreGive(stDataMutex);
+  } else {
+    cnt = stCfg.stockCount;
+  }
+  uint8_t total = (uint8_t)((cnt + ST_STOCKS_PER_PAGE - 1) / ST_STOCKS_PER_PAGE);
+  return total < 1 ? 1 : total;
+}
+
+static void drawStandaloneClock() {
+  static const char *WEEKDAYS[7] = {"週日", "週一", "週二", "週三", "週四", "週五", "週六"};
+  StConfig cfgSnap;
+  StWeatherData wxSnap;
+  StQuoteData q0Snap;
+  if (stDataMutex && xSemaphoreTake(stDataMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    cfgSnap = stCfg;
+    wxSnap = stWeather;
+    q0Snap = stQuotes[0];
+    xSemaphoreGive(stDataMutex);
+  } else {
+    cfgSnap = stCfg;
+    wxSnap = stWeather;
+    q0Snap = stQuotes[0];
+  }
+
+  gfx->fillScreen(RGB565_BLACK);
+
+  // Subtle circular watch dial tick ring
+  for (int i = 0; i < 60; i++) {
+    float ang = (i * 6.0f - 90.0f) * 0.0174532925f;
+    float ca = cosf(ang), sa = sinf(ang);
+    bool isHour = ((i % 5) == 0);
+    int rIn = isHour ? 210 : 215;
+    int rOut = 220;
+    uint16_t col = isHour ? 0x6B4D : 0x2945;
+    int x0 = CENTER + (int)lroundf(ca * rIn);
+    int y0 = CENTER + (int)lroundf(sa * rIn);
+    int x1 = CENTER + (int)lroundf(ca * rOut);
+    int y1 = CENTER + (int)lroundf(sa * rOut);
+    gfx->drawLine(x0, y0, x1, y1, col);
+    if (isHour) gfx->drawLine(x0 + 1, y0, x1 + 1, y1, col);
+  }
+
+  drawBatteryBadge();
+
+  struct tm tmNow;
+  bool timeOk = getLocalTime(&tmNow, 0) && (tmNow.tm_year + 1900 >= 2020);
+  if (timeOk) {
+    char dateBuf[48];
+    snprintf(dateBuf, sizeof(dateBuf), "%d月%d日 %s",
+             tmNow.tm_mon + 1, tmNow.tm_mday, WEEKDAYS[tmNow.tm_wday % 7]);
+    drawAaTextCentered(FONT_AA_28, 68, dateBuf, 0xCE7F, false, 320);
+
+    char hmBuf[12];
+    snprintf(hmBuf, sizeof(hmBuf), "%02d:%02d", tmNow.tm_hour, tmNow.tm_min);
+    if (!ecoActive) {
+      char secBuf[8];
+      snprintf(secBuf, sizeof(secBuf), ":%02d", tmNow.tm_sec);
+      int wHm = measureAaText(FONT_AA_76, hmBuf);
+      int wSec = measureAaText(FONT_AA_28, secBuf);
+      int startX = (LCD_WIDTH - (wHm + 4 + wSec)) / 2;
+      drawAaText(FONT_AA_76, startX, 96, hmBuf, RGB565_WHITE, false, 0);
+      drawAaText(FONT_AA_28, startX + wHm + 4, 154, secBuf, 0x9CF3, false, 0);
+    } else {
+      drawAaTextCentered(FONT_AA_76, 96, hmBuf, RGB565_WHITE, false, 380);
+    }
+  } else {
+    drawAaTextCentered(FONT_AA_28, 68, "NTP 校時中...", 0x9CF3, false, 320);
+    drawAaTextCentered(FONT_AA_76, 96, "--:--", RGB565_WHITE, false, 380);
+  }
+
+  // Weather summary capsule
+  gfx->fillRoundRect(76, 250, 314, 64, 32, 0x10A3);
+  gfx->drawRoundRect(76, 250, 314, 64, 32, 0x4228);
+  if (wxSnap.valid) {
+    drawStandaloneWeatherIcon(118, 282, wxSnap.icon, wxSnap.isDay, 0.36f);
+    char wxLine[96];
+    snprintf(wxLine, sizeof(wxLine), "%s  %d°C  %s", cfgSnap.city, wxSnap.temp, wxSnap.desc);
+    drawAaTextMidY(FONT_AA_20, 148, 250, 314, wxLine, RGB565_WHITE, false, false, 224);
+  } else {
+    drawAaTextMidX(FONT_AA_20, CENTER, 250, 314, "載入天氣中...", 0x9CF3, false, 260);
+  }
+
+  // Quick first stock ticker or standalone label
+  if (cfgSnap.stockCount > 0 && q0Snap.valid) {
+    char pBuf[24], pctBuf[20], leftBuf[48];
+    stFormatPrice(q0Snap.price, cfgSnap.stocks[0].market, q0Snap.valid, pBuf, sizeof(pBuf));
+    snprintf(leftBuf, sizeof(leftBuf), "%s  %s%s  ",
+             cfgSnap.stocks[0].disp, q0Snap.isUsd ? "$" : "", pBuf);
+    snprintf(pctBuf, sizeof(pctBuf), "%+.2f%%", q0Snap.pct);
+    uint16_t pctCol = (q0Snap.pct >= 0.0f) ? 0xFA8A : 0x274F;
+    int lw = measureAaText(FONT_AA_20, leftBuf);
+    int pw = measureAaText(FONT_AA_20, pctBuf);
+    int sx = (LCD_WIDTH - (lw + pw)) / 2;
+    drawAaTextMidY(FONT_AA_20, sx, 336, 374, leftBuf, 0xE77F, false, false, 0);
+    drawAaTextMidY(FONT_AA_20, sx + lw, 336, 374, pctBuf, pctCol, false, false, 0);
+  } else {
+    const char *sub = (WiFi.status() == WL_CONNECTED) ? "獨立模式" : "無網路";
+    drawAaTextMidX(FONT_AA_20, CENTER, 336, 374, sub, 0x8410, false, 240);
+  }
+
+  drawStandalonePageDots(0);
+}
+
+static void clockScreen() {
+  gfx = (gfx == gfx0) ? gfx1 : gfx0;
+  drawStandaloneClock();
+  submitFlush(gfx);
+}
+
+static void drawStandaloneWeather() {
+  static const char *WEEKDAYS[7] = {"週日", "週一", "週二", "週三", "週四", "週五", "週六"};
+  StConfig cfgSnap;
+  StWeatherData wxSnap;
+  if (stDataMutex && xSemaphoreTake(stDataMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    cfgSnap = stCfg;
+    wxSnap = stWeather;
+    xSemaphoreGive(stDataMutex);
+  } else {
+    cfgSnap = stCfg;
+    wxSnap = stWeather;
+  }
+
+  uint16_t *fb = gfx->getFramebuffer();
+  if (!wxSnap.valid) {
+    drawWeatherGradientBg(fb, false, ST_ICON_CLOUD);
+    drawBatteryBadge();
+    drawAaTextCentered(FONT_AA_28, 130, cfgSnap.city, RGB565_WHITE, true, 300);
+    drawAaTextCentered(FONT_AA_20, 210, "載入天氣中...", 0xCE7F, true, 300);
+    drawStandalonePageDots(1);
+    return;
+  }
+
+  drawWeatherGradientBg(fb, wxSnap.isDay, wxSnap.icon);
+  drawBatteryBadge();
+
+  struct tm tmNow;
+  if (getLocalTime(&tmNow, 0) && (tmNow.tm_year + 1900 >= 2020)) {
+    char dtBuf[48];
+    snprintf(dtBuf, sizeof(dtBuf), "%d/%d %s %02d:%02d",
+             tmNow.tm_mon + 1, tmNow.tm_mday, WEEKDAYS[tmNow.tm_wday % 7], tmNow.tm_hour, tmNow.tm_min);
+    drawAaTextCentered(FONT_AA_20, 32, dtBuf, 0xEF5F, true, 280);
+  }
+
+  drawAaTextCentered(FONT_AA_28, 56, cfgSnap.city, RGB565_WHITE, true, 284);
+  drawStandaloneWeatherIcon(124, 170, wxSnap.icon, wxSnap.isDay, 0.96f);
+
+  char tempBuf[16];
+  snprintf(tempBuf, sizeof(tempBuf), "%d°", wxSnap.temp);
+  int tempW = measureAaText(FONT_AA_76, tempBuf);
+  drawAaText(FONT_AA_76, 200, 82, tempBuf, RGB565_WHITE, true, 0);
+  if (200 + tempW + 28 < 420) {
+    drawAaText(FONT_AA_28, 200 + tempW + 2, 108, "C", 0xEF5F, true, 0);
+  }
+  drawAaText(FONT_AA_28, 204, 184, wxSnap.desc, RGB565_WHITE, true, 200);
+
+  char hiloBuf[64];
+  snprintf(hiloBuf, sizeof(hiloBuf), "最高 %d°  最低 %d°  體感 %d°", wxSnap.hi, wxSnap.lo, wxSnap.feels);
+  drawAaTextCentered(FONT_AA_20, 240, hiloBuf, 0xF7DF, true, 384);
+
+  // Dark frosted-glass detail card (y=290..376)
+  blendRoundedRect(fb, 60, 290, 406, 376, 20, 6, 14, 28, 10);
+  gfx->drawRoundRect(60, 290, 347, 87, 20, 0x7BEF);
+  gfx->drawFastVLine(175, 304, 59, 0x52AA);
+  gfx->drawFastVLine(291, 304, 59, 0x52AA);
+
+  char vHum[16], vPop[16], vWind[20];
+  snprintf(vHum, sizeof(vHum), "%d%%", wxSnap.hum);
+  snprintf(vPop, sizeof(vPop), "%d%%", wxSnap.pop);
+  snprintf(vWind, sizeof(vWind), "%d km/h", wxSnap.wind);
+
+  drawAaTextMidX(FONT_AA_20, 117, 298, 330, "濕度", 0xCE7F, true, 100);
+  drawAaTextMidX(FONT_AA_20, 117, 330, 368, vHum, RGB565_WHITE, true, 100);
+  drawAaTextMidX(FONT_AA_20, 233, 298, 330, "降雨機率", 0xCE7F, true, 104);
+  drawAaTextMidX(FONT_AA_20, 233, 330, 368, vPop, RGB565_WHITE, true, 104);
+  drawAaTextMidX(FONT_AA_20, 349, 298, 330, "風速", 0xCE7F, true, 104);
+  drawAaTextMidX(FONT_AA_20, 349, 330, 368, vWind, RGB565_WHITE, true, 104);
+
+  drawStandalonePageDots(1);
+}
+
+static void stSparkLine(int x0, int y0, int x1, int y1, uint16_t col) {
+  gfx->drawLine(x0, y0, x1, y1, col);
+  gfx->drawLine(x0, y0 + 1, x1, y1 + 1, col);
+}
+
+static void drawStandaloneStock() {
+  StConfig cfgSnap;
+  StQuoteData qSnap[MAX_ST_STOCKS];
+  if (stDataMutex && xSemaphoreTake(stDataMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    cfgSnap = stCfg;
+    memcpy(qSnap, stQuotes, sizeof(qSnap));
+    xSemaphoreGive(stDataMutex);
+  } else {
+    cfgSnap = stCfg;
+    memcpy(qSnap, stQuotes, sizeof(qSnap));
+  }
+
+  gfx->fillScreen(RGB565_BLACK);
+  drawBatteryBadge();
+
+  uint8_t totalPages = (uint8_t)((cfgSnap.stockCount + ST_STOCKS_PER_PAGE - 1) / ST_STOCKS_PER_PAGE);
+  if (totalPages < 1) totalPages = 1;
+  if (stStockSubIdx >= totalPages) stStockSubIdx = totalPages - 1;
+
+  if (totalPages > 1) {
+    char pgBuf[16];
+    snprintf(pgBuf, sizeof(pgBuf), "%u/%u", (unsigned)(stStockSubIdx + 1), (unsigned)totalPages);
+    drawAaTextMidX(FONT_AA_20, CENTER, 34, 66, pgBuf, 0xCE7F, false, 100);
+  }
+
+  int startIdx = stStockSubIdx * ST_STOCKS_PER_PAGE;
+  int countOnPage = min((int)ST_STOCKS_PER_PAGE, (int)cfgSnap.stockCount - startIdx);
+  if (countOnPage <= 0) {
+    drawAaTextCentered(FONT_AA_20, 210, "載入資料中...", 0x9CF3, false, 280);
+    drawStandalonePageDots(2);
+    return;
+  }
+
+  for (int row = 0; row < countOnPage; row++) {
+    int qi = startIdx + row;
+    const StStockDef &sd = cfgSnap.stocks[qi];
+    const StQuoteData &q = qSnap[qi];
+    const int x0 = 70, x1 = 396;
+    const int y0 = 76 + row * 78;
+
+    if (row > 0) {
+      gfx->drawFastHLine(74, y0 - 6, 319, 0x31A8);
+    }
+
+    // Top row: symbol + market tag (left), mini 44x24 sparkline (center), price (right)
+    char symFit[24];
+    fitAaText(FONT_AA_28, sd.disp, 110, symFit, sizeof(symFit));
+    int symW = measureAaText(FONT_AA_28, symFit);
+    drawAaTextMidY(FONT_AA_28, x0, y0, y0 + 32, symFit, RGB565_WHITE, false, false, 0);
+
+    int tagX = x0 + symW + 5;
+    if (tagX + 18 <= 200) {
+      const char *tLbl = (sd.market == ST_MKT_TW) ? "台" : ((sd.market == ST_MKT_CRYPTO) ? "幣" : "美");
+      uint16_t tCol = (sd.market == ST_MKT_TW) ? 0x1A7B : ((sd.market == ST_MKT_CRYPTO) ? 0xB281 : 0x0BB5);
+      gfx->fillRoundRect(tagX, y0 + 7, 18, 18, 4, tCol);
+      drawAaTextMidX(FONT_AA_14, tagX + 9, y0 + 7, y0 + 25, tLbl, RGB565_WHITE, false, 0);
+    }
+
+    uint16_t lineCol = 0x94B2;
+    uint16_t pillCol = 0x4AAA;
+    char pctBuf[20] = "--";
+    if (q.valid) {
+      if (q.pct >= 0.0f) {
+        lineCol = 0xFA8A;
+        pillCol = 0xD127;
+        snprintf(pctBuf, sizeof(pctBuf), "+%.2f%%", q.pct);
+      } else {
+        lineCol = 0x274F;
+        pillCol = 0x1449;
+        snprintf(pctBuf, sizeof(pctBuf), "%.2f%%", q.pct);
+      }
+    }
+
+    if (q.valid && q.ptsCount >= 2) {
+      const int sx = 206, sy = y0 + 4, sw = 44, sh = 24;
+      float mn = q.prev, mx = q.prev;
+      for (int i = 0; i < q.ptsCount; i++) {
+        if (q.pts[i] < mn) mn = q.pts[i];
+        if (q.pts[i] > mx) mx = q.pts[i];
+      }
+      float sp = mx - mn;
+      if (sp < 1e-6f) sp = 1e-6f;
+      int ry = sy + sh - (int)lroundf(((q.prev - mn) / sp) * (sh - 6)) - 3;
+      for (int dx = 0; dx < sw; dx += 6) {
+        gfx->drawFastHLine(sx + dx, ry, min(3, sw - dx), 0x632C);
+      }
+      for (int i = 0; i + 1 < q.ptsCount; i++) {
+        int px0 = sx + (i * sw) / (q.ptsCount - 1);
+        int py0 = sy + sh - (int)lroundf(((q.pts[i] - mn) / sp) * (sh - 6)) - 3;
+        int px1 = sx + ((i + 1) * sw) / (q.ptsCount - 1);
+        int py1 = sy + sh - (int)lroundf(((q.pts[i + 1] - mn) / sp) * (sh - 6)) - 3;
+        stSparkLine(px0, py0, px1, py1, lineCol);
+      }
+    }
+
+    char pNum[24], pBuf[28];
+    stFormatPrice(q.price, sd.market, q.valid, pNum, sizeof(pNum));
+    snprintf(pBuf, sizeof(pBuf), "%s%s", (q.valid && q.isUsd) ? "$" : "", pNum);
+    drawAaTextMidY(FONT_AA_28, x1, y0, y0 + 32, pBuf, RGB565_WHITE, true, false, 140);
+
+    // Bottom row: name (left), yesterday close + pct pill (right)
+    const int byTop = y0 + 36, byBot = y0 + 64;
+    drawAaTextMidY(FONT_AA_20, x0, byTop, byBot, sd.name, 0xD71F, false, false, 112);
+
+    const int px0 = 304, px1 = 396;
+    gfx->fillRoundRect(px0, byTop, px1 - px0, byBot - byTop, 8, pillCol);
+    drawAaTextMidX(FONT_AA_20, (px0 + px1) / 2, byTop, byBot, pctBuf, RGB565_WHITE, false, 84);
+
+    char prevNum[24], prevBuf[32];
+    stFormatPrice(q.prev, sd.market, q.valid, prevNum, sizeof(prevNum));
+    snprintf(prevBuf, sizeof(prevBuf), "昨 %s", prevNum);
+    drawAaTextMidY(FONT_AA_20, px0 - 6, byTop, byBot, prevBuf, 0xE77F, true, false, 118);
+  }
+
+  drawStandalonePageDots(2);
+}
+
+static bool stHttpGetToBuf(const char *url, bool isHttps, size_t *outLen) {
+  if (!stHttpBuf) return false;
+  *outLen = 0;
+  WiFiClientSecure secClient;
+  WiFiClient plainClient;
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setConnectTimeout(4000);
+  http.setTimeout(6000);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+
+  bool begun = false;
+  if (isHttps) {
+    secClient.setInsecure();
+    begun = http.begin(secClient, url);
+  } else {
+    begun = http.begin(plainClient, url);
+  }
+  if (!begun) return false;
+
+  http.addHeader("User-Agent", "Mozilla/5.0 NowPlayingESP32/1.0");
+  http.addHeader("Accept", "application/json");
+  http.addHeader("Accept-Encoding", "identity");
+
+  int code = http.GET();
+  if (code != HTTP_CODE_OK) {
+    http.end();
+    return false;
+  }
+
+  WiFiClient *stream = http.getStreamPtr();
+  int remaining = http.getSize();
+  size_t total = 0;
+  uint32_t t0 = millis();
+  while ((remaining < 0 || remaining > 0) && total < ST_HTTP_BUF_SIZE - 1) {
+    if (!standaloneActive || otaActive || screenOff || pcTcpConnected || WiFi.status() != WL_CONNECTED) {
+      http.end();
+      return false;
+    }
+    if (millis() - t0 > 6000UL) break;
+    size_t avail = stream->available();
+    if (avail > 0) {
+      size_t want = avail;
+      if (want > (ST_HTTP_BUF_SIZE - 1 - total)) want = ST_HTTP_BUF_SIZE - 1 - total;
+      int n = stream->readBytes((uint8_t *)(stHttpBuf + total), want);
+      if (n > 0) {
+        total += (size_t)n;
+        if (remaining > 0) remaining -= n;
+        t0 = millis();
+      }
+    } else if (!stream->connected()) {
+      break;
+    } else {
+      vTaskDelay(pdMS_TO_TICKS(10));
+    }
+  }
+  http.end();
+  stHttpBuf[total] = '\0';
+  *outLen = total;
+  return total > 0;
+}
+
+static bool stFetchOneYahoo(const char *sym, StQuoteData &out) {
+  char encSym[48];
+  stUrlEncode(sym, encSym, sizeof(encSym));
+  static const char *HOSTS[2] = {"query1.finance.yahoo.com", "query2.finance.yahoo.com"};
+  char url[192];
+  for (int h = 0; h < 2; h++) {
+    if (!standaloneActive || otaActive || screenOff || pcTcpConnected || WiFi.status() != WL_CONNECTED) return false;
+    snprintf(url, sizeof(url), "https://%s/v8/finance/chart/%s?range=1d&interval=30m&includePrePost=false", HOSTS[h], encSym);
+    size_t n = 0;
+    if (stHttpGetToBuf(url, true, &n) && stParseYahooChartJson(stHttpBuf, out)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void standaloneNetTask(void *) {
+  for (;;) {
+    if (!standaloneActive || otaActive || screenOff || pcTcpConnected || WiFi.status() != WL_CONNECTED) {
+      standaloneFetching = false;
+      vTaskDelay(pdMS_TO_TICKS(400));
+      continue;
+    }
+
+    if (stForceNetRefresh) {
+      stForceNetRefresh = false;
+      stWeatherNextMs = 0;
+      stStockNextMs = 0;
+    }
+
+    StConfig cfgSnap;
+    bool hasWx = false;
+    if (xSemaphoreTake(stDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      cfgSnap = stCfg;
+      hasWx = stWeather.valid;
+      xSemaphoreGive(stDataMutex);
+    } else {
+      vTaskDelay(pdMS_TO_TICKS(200));
+      continue;
+    }
+
+    if (!stNtpStarted || stNtpOffset != cfgSnap.utcOffsetSec) {
+      stNtpOffset = cfgSnap.utcOffsetSec;
+      stNtpStarted = true;
+      configTime(stNtpOffset, 0, "pool.ntp.org", "time.google.com", "time.nist.gov");
+    }
+
+    uint32_t now = millis();
+    bool needGeo = (!cfgSnap.hasCoords && !stIpGeoDone && stIpGeoFails < 2);
+    bool needWx = (!hasWx || stWeatherNextMs == 0 || (int32_t)(now - stWeatherNextMs) >= 0);
+    bool needStk = (stStockNextMs == 0 || (int32_t)(now - stStockNextMs) >= 0);
+
+    if (!needGeo && !needWx && !needStk) {
+      vTaskDelay(pdMS_TO_TICKS(500));
+      continue;
+    }
+
+    standaloneFetching = true;
+    vTaskDelay(pdMS_TO_TICKS(35));  // allow Core 1 to boost CPU to 240MHz and disable Wi-Fi modem sleep
+
+    if (needGeo && standaloneActive && !otaActive && !screenOff && !pcTcpConnected) {
+      size_t n = 0;
+      float lat = 0.0f, lon = 0.0f;
+      int32_t off = 28800;
+      char city[40] = "";
+      if (stHttpGetToBuf("http://ip-api.com/json/?fields=status,city,lat,lon,offset", false, &n) &&
+          stParseIpApiJson(stHttpBuf, lat, lon, off, city, sizeof(city))) {
+        stIpGeoDone = true;
+        if (xSemaphoreTake(stDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+          if (!stCfg.hasCoords) {
+            stCfg.hasCoords = true;
+            stCfg.lat = lat;
+            stCfg.lon = lon;
+            stCfg.utcOffsetSec = off;
+            stCopyCStr(stCfg.city, sizeof(stCfg.city), city);
+            cfgSnap = stCfg;
+          }
+          xSemaphoreGive(stDataMutex);
+        }
+        stWeatherDirty = true;
+      } else {
+        stIpGeoFails++;
+      }
+    }
+
+    if (needWx && standaloneActive && !otaActive && !screenOff && !pcTcpConnected) {
+      char url[280];
+      snprintf(url, sizeof(url),
+               "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
+               "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,is_day"
+               "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+               "&timezone=auto&forecast_days=1",
+               cfgSnap.lat, cfgSnap.lon);
+      size_t n = 0;
+      StWeatherData wxNew;
+      if (stHttpGetToBuf(url, true, &n) && stParseOpenMeteoJson(stHttpBuf, wxNew)) {
+        wxNew.fetchedMs = millis();
+        if (xSemaphoreTake(stDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+          stWeather = wxNew;
+          if (!stCfg.hasCoords) stCfg.utcOffsetSec = wxNew.utcOffsetSec;
+          xSemaphoreGive(stDataMutex);
+        }
+        if (wxNew.utcOffsetSec != stNtpOffset) {
+          stNtpOffset = wxNew.utcOffsetSec;
+          configTime(stNtpOffset, 0, "pool.ntp.org", "time.google.com", "time.nist.gov");
+        }
+        stWeatherDirty = true;
+        stWeatherNextMs = millis() + ST_WEATHER_EVERY_MS;
+      } else {
+        stWeatherNextMs = millis() + 60000UL;
+      }
+    }
+
+    if (needStk && standaloneActive && !otaActive && !screenOff && !pcTcpConnected) {
+      bool aborted = false;
+      for (uint8_t i = 0; i < cfgSnap.stockCount; i++) {
+        if (!standaloneActive || otaActive || screenOff || pcTcpConnected || WiFi.status() != WL_CONNECTED) {
+          aborted = true;
+          break;
+        }
+        StQuoteData qNew;
+        bool ok = stFetchOneYahoo(cfgSnap.stocks[i].yfSym, qNew);
+        if (!ok && cfgSnap.stocks[i].market == ST_MKT_TW) {
+          size_t sl = strlen(cfgSnap.stocks[i].yfSym);
+          if (sl > 3 && strcmp(cfgSnap.stocks[i].yfSym + sl - 3, ".TW") == 0) {
+            char alt[28];
+            snprintf(alt, sizeof(alt), "%sO", cfgSnap.stocks[i].yfSym);
+            ok = stFetchOneYahoo(alt, qNew);
+          }
+        }
+        if (ok) {
+          if (xSemaphoreTake(stDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            stQuotes[i] = qNew;
+            xSemaphoreGive(stDataMutex);
+          }
+          if (((i + 1) % 4) == 0) stStockDirty = true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(40));
+      }
+      if (!aborted) {
+        stStockDirty = true;
+        stStockNextMs = millis() + ST_STOCK_EVERY_MS;
+      }
+    }
+
+    standaloneFetching = false;
+    vTaskDelay(pdMS_TO_TICKS(300));
+  }
+}
+
 static void weatherScreen() {
   gfx = (gfx == gfx0) ? gfx1 : gfx0;
+  if (standaloneActive) {
+    drawStandaloneWeather();
+    submitFlush(gfx);
+    return;
+  }
   uint16_t *fb = gfx->getFramebuffer();
   if (hasWeather && weatherBuf && fb) {
     memcpy(fb, weatherBuf, (size_t)LCD_WIDTH * LCD_HEIGHT * sizeof(uint16_t));
@@ -715,6 +1694,11 @@ static void weatherScreen() {
 
 static void stockScreen() {
   gfx = (gfx == gfx0) ? gfx1 : gfx0;
+  if (standaloneActive) {
+    drawStandaloneStock();
+    submitFlush(gfx);
+    return;
+  }
   uint16_t *fb = gfx->getFramebuffer();
   if (hasStock && stockBuf && fb) {
     memcpy(fb, stockBuf, (size_t)LCD_WIDTH * LCD_HEIGHT * sizeof(uint16_t));
@@ -752,7 +1736,10 @@ static void drawOtaScreen(int pct, const char *subtitle) {
 }
 
 static void renderActivePage() {
-  if (activePage == PAGE_MUSIC) {
+  if (activePage == PAGE_CLOCK) {
+    stLastClockKey = -1;
+    clockScreen();
+  } else if (activePage == PAGE_MUSIC) {
     waitFlush();
     gfx0->fillScreen(RGB565_BLACK);
     gfx1->fillScreen(RGB565_BLACK);
@@ -773,8 +1760,8 @@ static void sendCtrlCmd(uint8_t cmd);
 static void applyWifiPowerSave() {
   if (!wifiConfigured || WiFi.getMode() == WIFI_OFF) return;
   wifi_ps_type_t ps = WIFI_PS_NONE;
-  if (!otaActive && (ecoActive || screenOff)) {
-    ps = (pcTimedOut || !wifiClient.connected()) ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM;
+  if (!otaActive && !standaloneFetching && (ecoActive || screenOff)) {
+    ps = (pcTimedOut || !pcTcpConnected) ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM;
   }
   if (ps != appliedWifiPs) {
     WiFi.setSleep(ps);
@@ -783,12 +1770,61 @@ static void applyWifiPowerSave() {
 }
 
 static void applyCpuFreq() {
-  uint32_t targetMhz = (!otaActive && (screenOff || ecoActive)) ? 80 : 240;
+  uint32_t targetMhz = (!otaActive && !standaloneFetching && (screenOff || ecoActive)) ? 80 : 240;
   if (targetMhz != appliedCpuMhz) {
     waitFlush();
     setCpuFrequencyMhz(targetMhz);
     appliedCpuMhz = targetMhz;
   }
+}
+
+static uint16_t stGetCarouselSec() {
+  uint16_t cSec = 10;
+  if (stDataMutex && xSemaphoreTake(stDataMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    cSec = stCfg.carouselSec;
+    xSemaphoreGive(stDataMutex);
+  } else {
+    cSec = stCfg.carouselSec;
+  }
+  return (cSec < 3) ? 10 : cSec;
+}
+
+static void stAdvanceCarousel(int dir) {
+  uint8_t totalStk = stGetStockTotalPages();
+  if (dir > 0) {
+    if (activePage == PAGE_CLOCK) {
+      activePage = PAGE_WEATHER;
+    } else if (activePage == PAGE_WEATHER) {
+      activePage = PAGE_STOCK;
+      stStockSubIdx = 0;
+    } else if (activePage == PAGE_STOCK) {
+      if (stStockSubIdx + 1 < totalStk) {
+        stStockSubIdx++;
+      } else {
+        activePage = PAGE_CLOCK;
+        stLastClockKey = -1;
+      }
+    } else {
+      activePage = PAGE_CLOCK;
+      stLastClockKey = -1;
+    }
+  } else {
+    if (activePage == PAGE_CLOCK) {
+      activePage = PAGE_STOCK;
+      stStockSubIdx = (uint8_t)(totalStk - 1);
+    } else if (activePage == PAGE_STOCK) {
+      if (stStockSubIdx > 0) {
+        stStockSubIdx--;
+      } else {
+        activePage = PAGE_WEATHER;
+      }
+    } else {
+      activePage = PAGE_CLOCK;
+      stLastClockKey = -1;
+    }
+  }
+  stNextSwitchMs = millis() + (uint32_t)stGetCarouselSec() * 1000UL;
+  if (!screenOff) renderActivePage();
 }
 
 static void updatePowerState(bool force = false) {
@@ -813,13 +1849,38 @@ static void updatePowerState(bool force = false) {
   ecoActive = wantEco;
 
   uint32_t sinceRx = (now > lastPcRxMs) ? (now - lastPcRxMs) : 0;
-  if (!pcTimedOut && sinceRx >= PC_DISCONNECT_OFF_MS) {
+  uint32_t sinceWifi = (wifiConnectedAtMs && now > wifiConnectedAtMs) ? (now - wifiConnectedAtMs) : 0;
+  bool wifiReady = (WiFi.status() == WL_CONNECTED);
+  bool wantStandalone = !otaActive && wifiReady && !pcTcpConnected &&
+      ((pcEverConnected && sinceRx >= PC_STANDALONE_DELAY_MS) ||
+       (!pcEverConnected && wifiConnectedAtMs != 0 && sinceWifi >= BOOT_STANDALONE_DELAY_MS && sinceRx >= BOOT_STANDALONE_DELAY_MS));
+
+  bool enteredStandalone = false;
+  if (wantStandalone && !standaloneActive) {
+    standaloneActive = true;
     pcTimedOut = true;
-    if (ecoActive) disconnectScreenOff = true;
+    disconnectScreenOff = false;
+    activePage = PAGE_CLOCK;
+    stStockSubIdx = 0;
+    stLastClockKey = -1;
+    stNextSwitchMs = now + (uint32_t)stGetCarouselSec() * 1000UL;
+    lastInteractMs = now;
+    enteredStandalone = true;
+  } else if (!wifiReady && standaloneActive) {
+    standaloneActive = false;
   }
-  if (pcTimedOut && ecoActive && !disconnectScreenOff) {
-    uint32_t sinceTouch = (now > lastInteractMs) ? (now - lastInteractMs) : 0;
-    if (sinceTouch >= PC_DISCONNECT_OFF_MS) disconnectScreenOff = true;
+
+  if (standaloneActive) {
+    disconnectScreenOff = false;
+  } else {
+    if (!pcTimedOut && sinceRx >= PC_DISCONNECT_OFF_MS) {
+      pcTimedOut = true;
+      if (ecoActive) disconnectScreenOff = true;
+    }
+    if (pcTimedOut && ecoActive && !disconnectScreenOff) {
+      uint32_t sinceTouch = (now > lastInteractMs) ? (now - lastInteractMs) : 0;
+      if (sinceTouch >= PC_DISCONNECT_OFF_MS) disconnectScreenOff = true;
+    }
   }
 
   uint32_t idle = (now > lastInteractMs) ? (now - lastInteractMs) : 0;
@@ -853,12 +1914,18 @@ static void updatePowerState(bool force = false) {
     panel->setBrightness(targetBr);
     appliedBrightness = targetBr;
     applyCpuFreq();
+    if (standaloneActive) {
+      stNextSwitchMs = now + (uint32_t)stGetCarouselSec() * 1000UL;
+    }
     renderActivePage();
     sendCtrlCmd(CMD_SCREEN_ON);
   } else if (force || targetBr != appliedBrightness) {
     waitFlush();
     panel->setBrightness(targetBr);
     appliedBrightness = targetBr;
+  }
+  if (enteredStandalone && !screenOff && !prevOff) {
+    renderActivePage();
   }
 
   applyWifiPowerSave();
@@ -908,7 +1975,9 @@ static void refreshBattery(bool force = false) {
     if (!force) {
       updatePowerState(false);
       if (!screenOff) {
-        if (activePage == PAGE_WEATHER) {
+        if (activePage == PAGE_CLOCK) {
+          clockScreen();
+        } else if (activePage == PAGE_WEATHER) {
           weatherScreen();
         } else if (activePage == PAGE_STOCK) {
           stockScreen();
@@ -948,25 +2017,38 @@ static void pollWifi() {
   bool conn = (WiFi.status() == WL_CONNECTED);
   if (conn && !wifiWasConnected) {
     wifiWasConnected = true;
+    wifiConnectedAtMs = millis();
     tcpServer.begin();
     tcpServer.setNoDelay(true);
     udp.begin(UDP_PORT);
     Serial.printf("NowPlaying: WiFi IP %s\n", WiFi.localIP().toString().c_str());
+    if (!stNtpStarted) {
+      stNtpStarted = true;
+      configTime(stNtpOffset, 0, "pool.ntp.org", "time.google.com", "time.nist.gov");
+    }
     applyWifiPowerSave();
     if (activePage == PAGE_USAGE && !screenOff) usageScreen();
   } else if (!conn && wifiWasConnected) {
     wifiWasConnected = false;
+    wifiConnectedAtMs = 0;
     if (wifiClient) wifiClient.stop();
+    pcTcpConnected = false;
     if (activePage == PAGE_USAGE && !screenOff) usageScreen();
   }
-  if (!conn) return;
+  if (!conn) {
+    pcTcpConnected = false;
+    return;
+  }
 
   // Aceptar nueva conexion TCP del PC (reemplaza la anterior)
   if (tcpServer.hasClient()) {
     if (wifiClient) wifiClient.stop();
     wifiClient = tcpServer.available();
     wifiClient.setNoDelay(true);
+    pcTcpConnected = wifiClient.connected();
     applyWifiPowerSave();
+  } else {
+    pcTcpConnected = (wifiClient && wifiClient.connected());
   }
 
   // Responder a descubrimiento UDP o emitir beacon si no hay cliente TCP
@@ -984,7 +2066,7 @@ static void pollWifi() {
     }
   }
   uint32_t beaconGap = (ecoActive || screenOff) ? 8000UL : 2000UL;
-  if (!wifiClient.connected() && (millis() - lastBeaconMs >= beaconGap)) {
+  if (!pcTcpConnected && (millis() - lastBeaconMs >= beaconGap)) {
     lastBeaconMs = millis();
     udp.beginPacket(IPAddress(255, 255, 255, 255), UDP_PORT);
     udp.printf("NOWPLAYING_ESP32:%d", TCP_PORT);
@@ -1102,36 +2184,40 @@ static void pollTouch() {
 
       if (abs(dx) >= 70 && abs(dx) * 2 > abs(dy) * 3 && dt < 900) {
         int dir = (dx < 0) ? 1 : -1;  // deslizar izquierda = siguiente, derecha = anterior
-        pageExplicit = true;
         activeBtn = 0;
-        if (activePage == PAGE_STOCK && stockSubTotal > 1) {
-          if (dir > 0 && stockSubIdx + 1 < stockSubTotal) {
-            stockSubIdx++;
-            sendCtrlCmd(CMD_STOCK_NEXT);
-          } else if (dir < 0 && stockSubIdx > 0) {
-            stockSubIdx--;
-            sendCtrlCmd(CMD_STOCK_PREV);
-          } else {
-            activePage = stepPage(activePage, dir);
-            sendCtrlCmd(swipeCmdForPage(activePage));
-            renderActivePage();
-          }
+        if (standaloneActive) {
+          stAdvanceCarousel(dir);
         } else {
-          activePage = stepPage(activePage, dir);
-          if (activePage == PAGE_STOCK) {
-            if (dir < 0 && stockSubTotal > 1) {
-              stockSubIdx = stockSubTotal - 1;
-              sendCtrlCmd(CMD_SWIPE_STOCK_LAST);
+          pageExplicit = true;
+          if (activePage == PAGE_STOCK && stockSubTotal > 1) {
+            if (dir > 0 && stockSubIdx + 1 < stockSubTotal) {
+              stockSubIdx++;
+              sendCtrlCmd(CMD_STOCK_NEXT);
+            } else if (dir < 0 && stockSubIdx > 0) {
+              stockSubIdx--;
+              sendCtrlCmd(CMD_STOCK_PREV);
             } else {
-              stockSubIdx = 0;
-              sendCtrlCmd(CMD_SWIPE_STOCK);
+              activePage = stepPage(activePage, dir);
+              sendCtrlCmd(swipeCmdForPage(activePage));
+              renderActivePage();
             }
           } else {
-            sendCtrlCmd(swipeCmdForPage(activePage));
+            activePage = stepPage(activePage, dir);
+            if (activePage == PAGE_STOCK) {
+              if (dir < 0 && stockSubTotal > 1) {
+                stockSubIdx = stockSubTotal - 1;
+                sendCtrlCmd(CMD_SWIPE_STOCK_LAST);
+              } else {
+                stockSubIdx = 0;
+                sendCtrlCmd(CMD_SWIPE_STOCK);
+              }
+            } else {
+              sendCtrlCmd(swipeCmdForPage(activePage));
+            }
+            renderActivePage();
           }
-          renderActivePage();
         }
-      } else if (abs(dx) < 45 && abs(dy) < 45 && dt < 1000) {
+      } else if (!standaloneActive && abs(dx) < 45 && abs(dy) < 45 && dt < 1000) {
         if (tY0 >= 356) {
           uint8_t btn;
           uint8_t cmd;
@@ -1175,8 +2261,17 @@ static void handleStream(Stream *link) {
 
   bool wasTimedOut = pcTimedOut;
   bool powerUpdated = false;
+  bool exitedStandalone = false;
+  pcEverConnected = true;
   lastPcRxMs = millis();
   pcTimedOut = false;
+  if (standaloneActive) {
+    standaloneActive = false;
+    exitedStandalone = true;
+    if (activePage == PAGE_CLOCK) {
+      activePage = musicPlaying ? PAGE_MUSIC : PAGE_USAGE;
+    }
+  }
   if (wasTimedOut && disconnectScreenOff) {
     disconnectScreenOff = false;
     lastInteractMs = lastPcRxMs;
@@ -1468,7 +2563,11 @@ static void handleStream(Stream *link) {
       Update.abort();
       otaActive = false;
     }
-    bool ok = (totalSize >= 65536UL && totalSize <= 3145728UL) && Update.begin(totalSize, U_FLASH);
+    uint32_t waitStart = millis();
+    while (standaloneFetching && (millis() - waitStart < 4500UL)) {
+      delay(10);
+    }
+    bool ok = !standaloneFetching && (totalSize >= 65536UL && totalSize <= 3145728UL) && Update.begin(totalSize, U_FLASH);
     if (ok) {
       Update.setMD5(md5Str);
       otaActive = true;
@@ -1538,6 +2637,105 @@ static void handleStream(Stream *link) {
       link->write(0x15);
     }
     powerUpdated = true;
+  } else if (type == 23 && len > 0 && len <= 2048) {
+    static char stCfgBuf[2049];
+    if (!readN(link, (uint8_t *)stCfgBuf, len)) return;
+    stCfgBuf[len] = 0;
+    StConfig parsed;
+    if (stParseConfigPayload(stCfgBuf, len, parsed)) {
+      bool changed = false;
+      bool coordsChanged = false;
+      bool stocksChanged = false;
+      bool utcChanged = false;
+      bool preservedCoords = false;
+      if (stDataMutex && xSemaphoreTake(stDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (parsed.hasCoords != stCfg.hasCoords ||
+            fabsf(parsed.lat - stCfg.lat) > 1e-4f ||
+            fabsf(parsed.lon - stCfg.lon) > 1e-4f ||
+            strcmp(parsed.city, stCfg.city) != 0) {
+          coordsChanged = true;
+          changed = true;
+        }
+        if (parsed.utcOffsetSec != stCfg.utcOffsetSec) {
+          utcChanged = true;
+          changed = true;
+        }
+        if (parsed.carouselEnabled != stCfg.carouselEnabled ||
+            parsed.carouselSec != stCfg.carouselSec) {
+          changed = true;
+        }
+        if (parsed.stockCount != stCfg.stockCount) {
+          stocksChanged = true;
+          changed = true;
+        } else {
+          for (uint8_t i = 0; i < parsed.stockCount; i++) {
+            if (parsed.stocks[i].market != stCfg.stocks[i].market ||
+                strcmp(parsed.stocks[i].disp, stCfg.stocks[i].disp) != 0 ||
+                strcmp(parsed.stocks[i].yfSym, stCfg.stocks[i].yfSym) != 0 ||
+                strcmp(parsed.stocks[i].name, stCfg.stocks[i].name) != 0) {
+              stocksChanged = true;
+              changed = true;
+              break;
+            }
+          }
+        }
+        if (changed) {
+          // Preserve auto-detected coords if PC payload did not include coordinates yet
+          if (!parsed.hasCoords && stCfg.hasCoords) {
+            parsed.hasCoords = stCfg.hasCoords;
+            parsed.lat = stCfg.lat;
+            parsed.lon = stCfg.lon;
+            stCopyCStr(parsed.city, sizeof(parsed.city), stCfg.city);
+            coordsChanged = false;
+            preservedCoords = true;
+          }
+          stCfg = parsed;
+          if (stocksChanged) memset(stQuotes, 0, sizeof(stQuotes));
+        }
+        xSemaphoreGive(stDataMutex);
+      }
+      if (changed) {
+        String toSave;
+        if (preservedCoords) {
+          char hdr[128];
+          snprintf(hdr, sizeof(hdr), "V1\nLOC|%.4f|%.4f|%ld|%s\nCAR|%d|%u\n",
+                   parsed.lat, parsed.lon, (long)parsed.utcOffsetSec, parsed.city,
+                   parsed.carouselEnabled ? 1 : 0, (unsigned)parsed.carouselSec);
+          toSave = hdr;
+          for (uint8_t i = 0; i < parsed.stockCount; i++) {
+            const char *mStr = (parsed.stocks[i].market == ST_MKT_TW) ? "tw" :
+                               ((parsed.stocks[i].market == ST_MKT_CRYPTO) ? "crypto" : "us");
+            char stkLn[112];
+            snprintf(stkLn, sizeof(stkLn), "STK|%s|%s|%s|%s\n",
+                     parsed.stocks[i].disp, mStr, parsed.stocks[i].yfSym, parsed.stocks[i].name);
+            toSave += stkLn;
+          }
+        } else {
+          toSave = stCfgBuf;
+        }
+        Preferences prefs;
+        if (prefs.begin("npcfg", false)) {
+          String curSaved = prefs.getString("stcfg", "");
+          if (curSaved != toSave) {
+            prefs.putString("stcfg", toSave);
+          }
+          prefs.end();
+        }
+        if (utcChanged) {
+          stNtpOffset = parsed.utcOffsetSec;
+          if (WiFi.status() == WL_CONNECTED) {
+            stNtpStarted = true;
+            configTime(stNtpOffset, 0, "pool.ntp.org", "time.google.com", "time.nist.gov");
+          }
+        }
+        if (coordsChanged || stocksChanged) {
+          stForceNetRefresh = true;
+        }
+      }
+      link->write(0x06);
+    } else {
+      link->write(0x15);
+    }
   } else {
     uint8_t d;
     while (len-- && readN(link, &d, 1)) {}
@@ -1545,6 +2743,9 @@ static void handleStream(Stream *link) {
 
   if (wasTimedOut && !powerUpdated) {
     updatePowerState(false);
+  }
+  if (exitedStandalone && !screenOff && type != 20) {
+    renderActivePage();
   }
 }
 
@@ -1564,6 +2765,10 @@ void setup() {
   Serial.setRxBufferSize(32768);
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);
+
+  stInitDefaultConfig(stCfg);
+  stDataMutex = xSemaphoreCreateMutex();
+  stHttpBuf = (char *)ps_malloc(ST_HTTP_BUF_SIZE);
 
   artBuf = (uint16_t *)heap_caps_malloc((size_t)ART * ART * sizeof(uint16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (!artBuf) artBuf = (uint16_t *)ps_malloc((size_t)ART * ART * sizeof(uint16_t));
@@ -1631,6 +2836,11 @@ void setup() {
       ecoOffSec = prefs.getUShort("ecooff", 180);
       if (ecoOffSec > 3600) ecoOffSec = 180;
       if (ecoDimSec > 0 && ecoOffSec > 0 && ecoDimSec >= ecoOffSec) ecoDimSec = ecoOffSec - 1;
+      String sc = prefs.getString("stcfg", "");
+      if (sc.length() > 0) {
+        stParseConfigPayload(sc.c_str(), sc.length(), stCfg);
+      }
+      stNtpOffset = stCfg.utcOffsetSec;
       prefs.end();
     }
   }
@@ -1642,6 +2852,9 @@ void setup() {
   usageScreen();
   lastInteractMs = lastPcRxMs = millis();
   updatePowerState(true);
+  if (stHttpBuf && stDataMutex) {
+    xTaskCreatePinnedToCore(standaloneNetTask, "stnet", 12288, nullptr, 1, nullptr, 0);
+  }
   Serial.println("NowPlaying: ready");
 }
 
@@ -1685,14 +2898,54 @@ void loop() {
   if (activeBtn && millis() >= activeBtnUntil) {
     activeBtn = 0;
     if (!screenOff) {
-      if (activePage == PAGE_WEATHER) weatherScreen();
+      if (activePage == PAGE_CLOCK) clockScreen();
+      else if (activePage == PAGE_WEATHER) weatherScreen();
       else if (activePage == PAGE_STOCK) stockScreen();
       else if (activePage == PAGE_USAGE) usageScreen();
       else renderMusicFrame();
     }
   }
 
-  if (!screenOff && !ecoActive && activePage == PAGE_MUSIC && musicPlaying) {
+  if (standaloneActive && !screenOff && !otaActive) {
+    bool didDraw = false;
+    if (stWeatherDirty) {
+      stWeatherDirty = false;
+      if (activePage == PAGE_WEATHER) { weatherScreen(); didDraw = true; }
+      else if (activePage == PAGE_CLOCK) { clockScreen(); didDraw = true; }
+    }
+    if (stStockDirty) {
+      stStockDirty = false;
+      if (activePage == PAGE_STOCK) { stockScreen(); didDraw = true; }
+      else if (activePage == PAGE_CLOCK && !didDraw) { clockScreen(); didDraw = true; }
+    }
+    if (activePage == PAGE_CLOCK) {
+      struct tm tmNow;
+      int key = -2;
+      if (getLocalTime(&tmNow, 0) && (tmNow.tm_year + 1900 >= 2020)) {
+        key = ecoActive
+            ? (tmNow.tm_hour * 60 + tmNow.tm_min)
+            : (tmNow.tm_hour * 3600 + tmNow.tm_min * 60 + tmNow.tm_sec);
+      }
+      if (key != stLastClockKey) {
+        stLastClockKey = key;
+        if (!didDraw) clockScreen();
+      }
+    }
+    bool carOn = true;
+    uint16_t carSec = 10;
+    if (stDataMutex && xSemaphoreTake(stDataMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+      carOn = stCfg.carouselEnabled;
+      carSec = stCfg.carouselSec;
+      xSemaphoreGive(stDataMutex);
+    } else {
+      carOn = stCfg.carouselEnabled;
+      carSec = stCfg.carouselSec;
+    }
+    if (carOn && (int32_t)(millis() - stNextSwitchMs) >= 0) {
+      stAdvanceCarousel(1);
+      stNextSwitchMs = millis() + (uint32_t)max((uint16_t)3, carSec) * 1000UL;
+    }
+  } else if (!screenOff && !ecoActive && activePage == PAGE_MUSIC && musicPlaying) {
     uint32_t now = millis();
     if (displayMode == 1 && vidBuf && vidLoadedFrames > 0) {
       uint32_t period = 1000 / max((uint16_t)1, vidFps);
@@ -1719,7 +2972,7 @@ void loop() {
       delay(30);
     } else if (ecoActive) {
       delay(20);
-    } else if (activePage == PAGE_MUSIC && musicPlaying && (hasArt || (displayMode == 1 && vidBuf && vidLoadedFrames > 0))) {
+    } else if (!standaloneActive && activePage == PAGE_MUSIC && musicPlaying && (hasArt || (displayMode == 1 && vidBuf && vidLoadedFrames > 0))) {
       delay(1);
     } else {
       delay(10);
