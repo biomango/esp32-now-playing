@@ -6,11 +6,13 @@ weather to the ESP32-S3 over USB serial or Wi-Fi TCP, with Auto/Manual screen
 switching, customizable screen carousel, and touch playback controls.
 """
 import asyncio
+import atexit
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from datetime import datetime, timezone
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
 import logging
@@ -58,8 +60,10 @@ TEXT_H = 74
 TEXT_SPLIT = 42
 YT_W = 368
 YT_H = 208
-YT_FPS = 15
-YT_JPEG_QUALITY = 68
+YT_FPS = 30
+YT_JPEG_QUALITY = 60
+YT_CAPTION_PORT = 5680
+YT_CAPTION_TTL = 4.0
 YT_TEXT_W = 380
 YT_TEXT_H = 54
 YT_TEXT_SPLIT = 30
@@ -1026,6 +1030,7 @@ PIP_TITLE_KEYWORDS = (
     "picture in picture",
     "picture-in-picture",
     "子母畫面",
+    "圖片中圖片",
     "畫中畫",
     "画中画",
     "ピクチャー イン ピクチャー",
@@ -1047,6 +1052,272 @@ YT_PWA_IDS = ("youtube", "agimnkijcaahngcdmfeangaknmldooml", "308046b0af4a39cb")
 YT_BROWSER_IDS = (
     "chrome", "msedge", "edge", "firefox", "brave", "opera", "vivaldi", "arc", "zen", "chromium",
 )
+
+_yt_caption_lock = threading.Lock()
+_yt_caption_text = ""
+_yt_caption_ts = 0.0
+_yt_caption_server = None
+_yt_caption_cache: tuple[str, tuple[int, int, np.ndarray, np.ndarray, np.ndarray] | None] = ("", None)
+
+
+def set_yt_caption(text: str):
+    global _yt_caption_text, _yt_caption_ts
+    cleaned = re.sub(r"[ \t\r\f\v]+", " ", str(text or ""))
+    cleaned = re.sub(r" *\n *", "\n", cleaned)
+    cleaned = re.sub(r"\n{2,}", "\n", cleaned).strip()
+    if len(cleaned) > 200:
+        cleaned = cleaned[:199] + "…"
+    with _yt_caption_lock:
+        _yt_caption_text = cleaned
+        _yt_caption_ts = time.monotonic()
+
+
+def get_active_yt_caption(now: float | None = None) -> str:
+    t = time.monotonic() if now is None else now
+    with _yt_caption_lock:
+        if _yt_caption_text and (t - _yt_caption_ts) <= YT_CAPTION_TTL:
+            return _yt_caption_text
+    return ""
+
+
+def start_yt_caption_server(port: int = YT_CAPTION_PORT, register_global: bool = True):
+    global _yt_caption_server
+    if register_global and _yt_caption_server is not None:
+        return _yt_caption_server
+
+    class _CaptionHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def _send_cors(self):
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self._send_cors()
+            self.end_headers()
+
+        def do_GET(self):
+            if self.path.split("?", 1)[0] == "/health":
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"ok")
+            else:
+                self.send_response(404)
+                self._send_cors()
+                self.end_headers()
+
+        def do_POST(self):
+            if self.path.split("?", 1)[0] != "/caption":
+                self.send_response(404)
+                self._send_cors()
+                self.end_headers()
+                return
+            try:
+                clen = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                clen = 0
+            if clen < 0 or clen > 4096:
+                self.send_response(413)
+                self._send_cors()
+                self.end_headers()
+                return
+            body = self.rfile.read(clen) if clen > 0 else b""
+            try:
+                data = json.loads(body.decode("utf-8")) if body else {}
+                text = data.get("text", "") if isinstance(data, dict) else ""
+            except Exception:
+                self.send_response(400)
+                self._send_cors()
+                self.end_headers()
+                return
+            set_yt_caption(text)
+            self.send_response(204)
+            self._send_cors()
+            self.end_headers()
+
+    class _ReuseHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    try:
+        srv = _ReuseHTTPServer(("127.0.0.1", port), _CaptionHandler)
+    except OSError as e:
+        log.warning("YouTube caption server failed to bind 127.0.0.1:%d: %s", port, e)
+        return None
+    if register_global:
+        _yt_caption_server = srv
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    log.info("YouTube caption server listening on http://127.0.0.1:%d", srv.server_address[1])
+    return srv
+
+
+def _wrap_caption_lines(draw: ImageDraw.ImageDraw, text: str, font, max_w: int, max_lines: int = 2) -> list[str]:
+    lines: list[str] = []
+    truncated = False
+
+    def _tw(s: str) -> float:
+        return draw.textlength(s, font=font) if s else 0.0
+
+    for raw_para in text.split("\n"):
+        para = raw_para.strip()
+        if not para:
+            continue
+        cur = ""
+        tokens = re.findall(r"\s+|\S", para)
+        # Group ASCII word runs so English words wrap cleanly when possible
+        grouped: list[str] = []
+        buf = ""
+        for ch in para:
+            if ord(ch) < 128 and not ch.isspace():
+                buf += ch
+            else:
+                if buf:
+                    grouped.append(buf)
+                    buf = ""
+                grouped.append(ch)
+        if buf:
+            grouped.append(buf)
+        del tokens
+
+        for tok in grouped:
+            if tok.isspace() and not cur:
+                continue
+            cand = cur + tok
+            if _tw(cand) <= max_w:
+                cur = cand
+                continue
+            if cur.strip():
+                lines.append(cur.rstrip())
+                if len(lines) >= max_lines:
+                    truncated = True
+                    cur = ""
+                    break
+                cur = "" if tok.isspace() else tok
+                if cur and _tw(cur) > max_w:
+                    # Break oversized single Latin token char-by-char
+                    part = ""
+                    for c in cur:
+                        if part and _tw(part + c) > max_w:
+                            lines.append(part)
+                            if len(lines) >= max_lines:
+                                truncated = True
+                                part = ""
+                                break
+                            part = c
+                        else:
+                            part += c
+                    cur = part
+            else:
+                # First token on line already exceeds max_w: split char-by-char
+                part = ""
+                for c in tok:
+                    if part and _tw(part + c) > max_w:
+                        lines.append(part)
+                        if len(lines) >= max_lines:
+                            truncated = True
+                            part = ""
+                            break
+                        part = c
+                    else:
+                        part += c
+                cur = part
+            if truncated:
+                break
+        if truncated:
+            break
+        if cur.strip():
+            lines.append(cur.rstrip())
+            if len(lines) >= max_lines:
+                # Check if more non-empty paragraphs follow
+                truncated = any(p.strip() for p in text.split("\n")[text.split("\n").index(raw_para) + 1 :])
+                break
+
+    if not lines:
+        return []
+    lines = lines[:max_lines]
+    if truncated:
+        last = lines[-1].rstrip("…")
+        while last and _tw(last + "…") > max_w:
+            last = last[:-1]
+        lines[-1] = (last + "…") if last else "…"
+    return lines
+
+
+def _get_yt_caption_overlay(text: str):
+    global _yt_caption_cache
+    if not text:
+        return None
+    cached_txt, cached_ov = _yt_caption_cache
+    if cached_txt == text:
+        return cached_ov
+
+    font = _load_font(17, bold=True)
+    probe = Image.new("RGBA", (1, 1), (0, 0, 0, 0))
+    pd = ImageDraw.Draw(probe)
+    pad_x = 10
+    pad_y = 4
+    line_gap = 2
+    max_text_w = YT_W - 20 - pad_x * 2
+    lines = _wrap_caption_lines(pd, text, font, max_text_w, max_lines=2)
+    if not lines:
+        _yt_caption_cache = (text, None)
+        return None
+
+    bboxes = [pd.textbbox((0, 0), ln, font=font, stroke_width=1) for ln in lines]
+    widths = [b[2] - b[0] for b in bboxes]
+    heights = [b[3] - b[1] for b in bboxes]
+    pill_w = min(YT_W - 8, max(widths) + pad_x * 2)
+    pill_h = sum(heights) + line_gap * (len(lines) - 1) + pad_y * 2
+    strip_h = min(YT_H, pill_h)
+    y_top = max(0, YT_H - strip_h - 4)
+
+    ov_img = Image.new("RGBA", (YT_W, strip_h), (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov_img)
+    x0 = (YT_W - pill_w) // 2
+    od.rounded_rectangle((x0, 0, x0 + pill_w, strip_h - 1), radius=7, fill=(0, 0, 0, 178))
+
+    cur_y = (strip_h - (sum(heights) + line_gap * (len(lines) - 1))) // 2
+    for ln, b, lw, lh in zip(lines, bboxes, widths, heights):
+        tx = (YT_W - lw) // 2 - b[0]
+        ty = cur_y - b[1]
+        od.text(
+            (tx, ty),
+            ln,
+            font=font,
+            fill=(255, 255, 255, 255),
+            stroke_width=1,
+            stroke_fill=(0, 0, 0, 235),
+        )
+        cur_y += lh + line_gap
+
+    rgba = np.asarray(ov_img, dtype=np.uint16)
+    alpha = rgba[:, :, 3:4]
+    a256 = (alpha * 256 + 127) // 255
+    inv_a = (256 - a256).astype(np.uint16)
+    fg_rgb_premul = (rgba[:, :, :3] * a256).astype(np.uint16)
+    fg_bgr_premul = fg_rgb_premul[:, :, ::-1].copy()
+    ov = (y_top, strip_h, fg_rgb_premul, fg_bgr_premul, inv_a)
+    _yt_caption_cache = (text, ov)
+    return ov
+
+
+def composite_yt_caption(frame: np.ndarray, caption: str, is_bgr: bool = False) -> np.ndarray:
+    if not caption:
+        return frame
+    ov = _get_yt_caption_overlay(caption)
+    if ov is None:
+        return frame
+    y_top, strip_h, fg_rgb_premul, fg_bgr_premul, inv_a = ov
+    fg_premul = fg_bgr_premul if is_bgr else fg_rgb_premul
+    bg = frame[y_top : y_top + strip_h]
+    frame[y_top : y_top + strip_h] = ((bg.astype(np.uint16) * inv_a + fg_premul) >> 8).astype(np.uint8)
+    return frame
 
 
 def get_youtube_session(mgr):
@@ -1087,17 +1358,70 @@ def render_yt_text_banner(title: str, channel: str) -> bytes:
     return packed.tobytes()
 
 
-def encode_yt_jpeg(img: Image.Image, quality: int = YT_JPEG_QUALITY) -> bytes:
+def encode_yt_bgr(bgr: np.ndarray, quality: int = YT_JPEG_QUALITY, caption: str = "") -> bytes:
+    if bgr is None or bgr.ndim != 3 or bgr.shape[2] < 3:
+        return b""
+    sh, sw = bgr.shape[:2]
+    if sw <= 0 or sh <= 0:
+        return b""
+    bgr3 = bgr[:, :, :3]
+    q = max(30, min(95, int(quality)))
+    scale = min(YT_W / sw, YT_H / sh)
+    nw = max(1, min(YT_W, int(round(sw * scale))))
+    nh = max(1, min(YT_H, int(round(sh * scale))))
+    x0 = (YT_W - nw) // 2
+    y0 = (YT_H - nh) // 2
+
+    if cv2 is not None:
+        if sw == nw and sh == nh:
+            resized = bgr3
+        else:
+            resized = cv2.resize(bgr3, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        if nw == YT_W and nh == YT_H:
+            canvas = resized.copy()
+        else:
+            canvas = np.zeros((YT_H, YT_W, 3), dtype=np.uint8)
+            canvas[y0 : y0 + nh, x0 : x0 + nw] = resized
+        if caption:
+            composite_yt_caption(canvas, caption, is_bgr=True)
+        ok, enc = cv2.imencode(
+            ".jpg",
+            canvas,
+            [int(cv2.IMWRITE_JPEG_QUALITY), q, int(cv2.IMWRITE_JPEG_PROGRESSIVE), 0],
+        )
+        return enc.tobytes() if ok else b""
+
+    rgb = np.ascontiguousarray(bgr3[:, :, ::-1])
+    resized_im = Image.fromarray(rgb, "RGB").resize((nw, nh), Image.BILINEAR)
+    canvas_im = Image.new("RGB", (YT_W, YT_H), (0, 0, 0))
+    canvas_im.paste(resized_im, (x0, y0))
+    if caption:
+        arr_rgb = np.array(canvas_im, dtype=np.uint8, copy=True)
+        composite_yt_caption(arr_rgb, caption, is_bgr=False)
+        canvas_im = Image.fromarray(arr_rgb, "RGB")
+    buf = BytesIO()
+    canvas_im.save(buf, format="JPEG", quality=q, progressive=False, optimize=False, subsampling=2)
+    return buf.getvalue()
+
+
+def encode_yt_jpeg(img: Image.Image, quality: int = YT_JPEG_QUALITY, caption: str = "") -> bytes:
     rgb = img.convert("RGB")
     sw, sh = rgb.size
     if sw <= 0 or sh <= 0:
         return b""
+    if cv2 is not None:
+        bgr = cv2.cvtColor(np.asarray(rgb, dtype=np.uint8), cv2.COLOR_RGB2BGR)
+        return encode_yt_bgr(bgr, quality=quality, caption=caption)
     scale = min(YT_W / sw, YT_H / sh)
     nw = max(1, min(YT_W, int(round(sw * scale))))
     nh = max(1, min(YT_H, int(round(sh * scale))))
     resized = rgb.resize((nw, nh), Image.BILINEAR)
     canvas = Image.new("RGB", (YT_W, YT_H), (0, 0, 0))
     canvas.paste(resized, ((YT_W - nw) // 2, (YT_H - nh) // 2))
+    if caption:
+        arr = np.array(canvas, dtype=np.uint8, copy=True)
+        composite_yt_caption(arr, caption, is_bgr=False)
+        canvas = Image.fromarray(arr, "RGB")
     buf = BytesIO()
     canvas.save(
         buf,
@@ -1139,7 +1463,6 @@ def classify_pip_candidate(
         exe in BROWSER_EXES
         and cls in ("Chrome_WidgetWin_1", "MozillaDialogClass", "MozillaWindowClass")
         and is_topmost
-        and not has_owner
         and not any(k in tlow for k in PIP_REJECT_KEYWORDS)
     ):
         ar = w / float(h)
@@ -1156,6 +1479,13 @@ class _WIN_RECT(ctypes.Structure):
         ("top", ctypes.c_long),
         ("right", ctypes.c_long),
         ("bottom", ctypes.c_long),
+    ]
+
+
+class _WIN_POINT(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_long),
+        ("y", ctypes.c_long),
     ]
 
 
@@ -1182,12 +1512,105 @@ class _BITMAPINFO(ctypes.Structure):
     ]
 
 
+_win32_apis_ready = False
+_ENUM_WND_PROC = None
+
+
+def _init_win32_apis():
+    global _win32_apis_ready, _ENUM_WND_PROC
+    if sys.platform != "win32" or _win32_apis_ready:
+        return
+    k32 = ctypes.windll.kernel32
+    u32 = ctypes.windll.user32
+    g32 = ctypes.windll.gdi32
+    _ENUM_WND_PROC = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.QueryFullProcessImageNameW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_wchar_p,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    k32.QueryFullProcessImageNameW.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+
+    u32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    u32.GetSystemMetrics.restype = ctypes.c_int
+    u32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    u32.IsWindowVisible.restype = ctypes.c_int
+    u32.IsIconic.argtypes = [ctypes.c_void_p]
+    u32.IsIconic.restype = ctypes.c_int
+    u32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_WIN_RECT)]
+    u32.GetWindowRect.restype = ctypes.c_int
+    u32.GetClientRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_WIN_RECT)]
+    u32.GetClientRect.restype = ctypes.c_int
+    u32.ClientToScreen.argtypes = [ctypes.c_void_p, ctypes.POINTER(_WIN_POINT)]
+    u32.ClientToScreen.restype = ctypes.c_int
+    u32.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    u32.GetClassNameW.restype = ctypes.c_int
+    u32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    u32.GetWindowTextW.restype = ctypes.c_int
+    u32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    u32.GetWindowLongW.restype = ctypes.c_long
+    u32.GetWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    u32.GetWindow.restype = ctypes.c_void_p
+    u32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    u32.GetWindowThreadProcessId.restype = ctypes.c_uint32
+    u32.GetDC.argtypes = [ctypes.c_void_p]
+    u32.GetDC.restype = ctypes.c_void_p
+    u32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    u32.ReleaseDC.restype = ctypes.c_int
+    u32.PrintWindow.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+    u32.PrintWindow.restype = ctypes.c_int
+    u32.EnumWindows.argtypes = [_ENUM_WND_PROC, ctypes.c_void_p]
+    u32.EnumWindows.restype = ctypes.c_int
+
+    g32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+    g32.CreateCompatibleDC.restype = ctypes.c_void_p
+    g32.CreateCompatibleBitmap.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    g32.CreateCompatibleBitmap.restype = ctypes.c_void_p
+    g32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    g32.SelectObject.restype = ctypes.c_void_p
+    g32.DeleteObject.argtypes = [ctypes.c_void_p]
+    g32.DeleteObject.restype = ctypes.c_int
+    g32.DeleteDC.argtypes = [ctypes.c_void_p]
+    g32.DeleteDC.restype = ctypes.c_int
+    g32.BitBlt.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint32,
+    ]
+    g32.BitBlt.restype = ctypes.c_int
+    g32.GetDIBits.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.POINTER(_BITMAPINFO),
+        ctypes.c_uint32,
+    ]
+    g32.GetDIBits.restype = ctypes.c_int
+
+    _win32_apis_ready = True
+
+
 def _win32_exe_name(pid: int) -> str:
     if sys.platform != "win32" or pid <= 0:
         return ""
+    _init_win32_apis()
     k32 = ctypes.windll.kernel32
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
     if not h:
         return ""
     try:
@@ -1203,143 +1626,229 @@ def _win32_exe_name(pid: int) -> str:
 def find_pip_window() -> tuple[int, tuple[int, int, int, int]] | None:
     if sys.platform != "win32":
         return None
+    _init_win32_apis()
     user32 = ctypes.windll.user32
-    dwmapi = getattr(ctypes.windll, "dwmapi", None)
     GWL_EXSTYLE = -20
     WS_EX_TOPMOST = 0x00000008
     GW_OWNER = 4
-    DWMWA_EXTENDED_FRAME_BOUNDS = 9
 
     screen_w = int(user32.GetSystemMetrics(0))
     screen_h = int(user32.GetSystemMetrics(1))
-    candidates: list[tuple[int, int, int, tuple[int, int, int, int]]] = []
-
-    ENUM_PROC = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+    candidates: list[tuple[int, int, int, int, tuple[int, int, int, int]]] = []
 
     def _cb(hwnd, _lparam):
-        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
-            return 1
-        rect = _WIN_RECT()
-        got_rect = False
-        if dwmapi is not None:
-            try:
-                if dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), ctypes.sizeof(rect)) == 0:
-                    got_rect = True
-            except Exception:
-                got_rect = False
-        if not got_rect and not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-            return 1
-        w = int(rect.right - rect.left)
-        h = int(rect.bottom - rect.top)
-        if w < 120 or h < 80:
-            return 1
+        try:
+            if not hwnd or not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                return 1
+            rect = _WIN_RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return 1
+            w = int(rect.right - rect.left)
+            h = int(rect.bottom - rect.top)
+            if w < 120 or h < 80:
+                return 1
 
-        cls_buf = ctypes.create_unicode_buffer(128)
-        user32.GetClassNameW(hwnd, cls_buf, len(cls_buf))
-        title_buf = ctypes.create_unicode_buffer(256)
-        user32.GetWindowTextW(hwnd, title_buf, len(title_buf))
-        exstyle = int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE))
-        is_topmost = (exstyle & WS_EX_TOPMOST) != 0
-        has_owner = bool(user32.GetWindow(hwnd, GW_OWNER))
+            cls_buf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(hwnd, cls_buf, len(cls_buf))
+            title_buf = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(hwnd, title_buf, len(title_buf))
+            exstyle = int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE))
+            is_topmost = (exstyle & WS_EX_TOPMOST) != 0
+            has_owner = bool(user32.GetWindow(hwnd, GW_OWNER))
 
-        pid = ctypes.c_uint32(0)
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        exe = _win32_exe_name(int(pid.value))
+            pid = ctypes.c_uint32(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            exe = _win32_exe_name(int(pid.value))
 
-        tier = classify_pip_candidate(
-            exe, cls_buf.value, title_buf.value, is_topmost, has_owner, w, h, screen_w, screen_h
-        )
-        if tier > 0:
-            candidates.append((tier, w * h, int(hwnd), (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))))
+            tier = classify_pip_candidate(
+                exe, cls_buf.value, title_buf.value, is_topmost, has_owner, w, h, screen_w, screen_h
+            )
+            if tier > 0:
+                candidates.append(
+                    (tier, 0 if has_owner else 1, w * h, int(hwnd), (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)))
+                )
+        except Exception as e:
+            log.warning("PiP window callback error: %s", e)
         return 1
 
     try:
-        user32.EnumWindows(ENUM_PROC(_cb), 0)
+        user32.EnumWindows(_ENUM_WND_PROC(_cb), None)
     except Exception as e:
-        log.debug("EnumWindows PiP scan failed: %s", e)
+        log.warning("EnumWindows PiP scan failed: %s", e)
         return None
     if not candidates:
         return None
-    candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    _, _, hwnd, bbox = candidates[0]
+    candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+    _, _, _, hwnd, bbox = candidates[0]
     return hwnd, bbox
 
 
-def capture_pip_image(hwnd: int, fallback_bbox: tuple[int, int, int, int]) -> Image.Image | None:
-    if sys.platform != "win32":
-        return None
-    user32 = ctypes.windll.user32
-    gdi32 = ctypes.windll.gdi32
-    rect = _WIN_RECT()
-    if user32.GetClientRect(hwnd, ctypes.byref(rect)):
-        w = int(rect.right - rect.left)
-        h = int(rect.bottom - rect.top)
-        if w >= 64 and h >= 40:
-            hdc_win = user32.GetDC(hwnd)
-            if hdc_win:
-                hdc_mem = None
-                hbmp = None
-                old_obj = None
-                try:
-                    hdc_mem = gdi32.CreateCompatibleDC(hdc_win)
-                    if hdc_mem:
-                        hbmp = gdi32.CreateCompatibleBitmap(hdc_win, w, h)
-                        if hbmp:
-                            old_obj = gdi32.SelectObject(hdc_mem, hbmp)
-                            ok = user32.PrintWindow(hwnd, hdc_mem, 3)
-                            if not ok:
-                                ok = user32.PrintWindow(hwnd, hdc_mem, 2)
-                            if ok:
-                                bmi = _BITMAPINFO()
-                                bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
-                                bmi.bmiHeader.biWidth = w
-                                bmi.bmiHeader.biHeight = -h
-                                bmi.bmiHeader.biPlanes = 1
-                                bmi.bmiHeader.biBitCount = 32
-                                bmi.bmiHeader.biCompression = 0
-                                raw_buf = ctypes.create_string_buffer(w * h * 4)
-                                rows = gdi32.GetDIBits(hdc_mem, hbmp, 0, h, raw_buf, ctypes.byref(bmi), 0)
-                                if rows == h:
-                                    arr = np.frombuffer(raw_buf, dtype=np.uint8).reshape((h, w, 4))
-                                    rgb = arr[:, :, 2::-1].copy()
-                                    if int(rgb.max()) > 4:
-                                        return Image.fromarray(rgb, "RGB")
-                except Exception as e:
-                    log.debug("PrintWindow PiP capture failed: %s", e)
-                finally:
-                    if hdc_mem and old_obj:
-                        try:
-                            gdi32.SelectObject(hdc_mem, old_obj)
-                        except Exception:
-                            pass
-                    if hbmp:
-                        try:
-                            gdi32.DeleteObject(hbmp)
-                        except Exception:
-                            pass
-                    if hdc_mem:
-                        try:
-                            gdi32.DeleteDC(hdc_mem)
-                        except Exception:
-                            pass
-                    try:
-                        user32.ReleaseDC(hwnd, hdc_win)
-                    except Exception:
-                        pass
+class _PipCapturer:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.hwnd = 0
+        self.w = 0
+        self.h = 0
+        self.hdc_mem = None
+        self.hbmp = None
+        self.old_obj = None
+        self.raw_buf = None
+        self.bmi = None
+        self.pw_black_streak = 0
 
-    if ImageGrab is not None:
-        try:
-            return ImageGrab.grab(bbox=fallback_bbox, all_screens=True).convert("RGB")
-        except Exception as e:
-            log.debug("ImageGrab PiP fallback failed: %s", e)
-    return None
+    def _release_gdi_unlocked(self):
+        if sys.platform != "win32":
+            self.hdc_mem = None
+            self.hbmp = None
+            self.old_obj = None
+            self.raw_buf = None
+            self.bmi = None
+            self.w = 0
+            self.h = 0
+            return
+        gdi32 = ctypes.windll.gdi32
+        if self.hdc_mem and self.old_obj:
+            try:
+                gdi32.SelectObject(self.hdc_mem, self.old_obj)
+            except Exception:
+                pass
+        if self.hbmp:
+            try:
+                gdi32.DeleteObject(self.hbmp)
+            except Exception:
+                pass
+        if self.hdc_mem:
+            try:
+                gdi32.DeleteDC(self.hdc_mem)
+            except Exception:
+                pass
+        self.hdc_mem = None
+        self.hbmp = None
+        self.old_obj = None
+        self.raw_buf = None
+        self.bmi = None
+        self.w = 0
+        self.h = 0
+
+    def reset(self):
+        with self._lock:
+            self._release_gdi_unlocked()
+            self.hwnd = 0
+            self.pw_black_streak = 0
+
+    def _ensure_surface_unlocked(self, hwnd: int, w: int, h: int, hdc_ref) -> bool:
+        if self.hdc_mem and self.hbmp and self.raw_buf is not None and self.bmi is not None and self.w == w and self.h == h:
+            return True
+        self._release_gdi_unlocked()
+        gdi32 = ctypes.windll.gdi32
+        hdc_mem = gdi32.CreateCompatibleDC(hdc_ref)
+        if not hdc_mem:
+            return False
+        hbmp = gdi32.CreateCompatibleBitmap(hdc_ref, w, h)
+        if not hbmp:
+            gdi32.DeleteDC(hdc_mem)
+            return False
+        old_obj = gdi32.SelectObject(hdc_mem, hbmp)
+        bmi = _BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = w
+        bmi.bmiHeader.biHeight = -h
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = 0
+        self.hdc_mem = hdc_mem
+        self.hbmp = hbmp
+        self.old_obj = old_obj
+        self.raw_buf = ctypes.create_string_buffer(w * h * 4)
+        self.bmi = bmi
+        self.w = w
+        self.h = h
+        return True
+
+    def capture_bgr(self, hwnd: int, fallback_bbox: tuple[int, int, int, int]) -> np.ndarray | None:
+        if sys.platform == "win32":
+            _init_win32_apis()
+            user32 = ctypes.windll.user32
+            gdi32 = ctypes.windll.gdi32
+            SRCCOPY = 0x00CC0020
+            with self._lock:
+                if hwnd != self.hwnd:
+                    self._release_gdi_unlocked()
+                    self.hwnd = hwnd
+                    self.pw_black_streak = 0
+                rect = _WIN_RECT()
+                if user32.GetClientRect(hwnd, ctypes.byref(rect)):
+                    w = int(rect.right - rect.left)
+                    h = int(rect.bottom - rect.top)
+                    if w >= 64 and h >= 40:
+                        hdc_win = user32.GetDC(hwnd)
+                        if hdc_win:
+                            try:
+                                if self._ensure_surface_unlocked(hwnd, w, h, hdc_win):
+                                    if self.pw_black_streak < 2:
+                                        ok = user32.PrintWindow(hwnd, self.hdc_mem, 3)
+                                        if not ok:
+                                            ok = user32.PrintWindow(hwnd, self.hdc_mem, 2)
+                                        if ok:
+                                            rows = gdi32.GetDIBits(
+                                                self.hdc_mem, self.hbmp, 0, h, self.raw_buf, ctypes.byref(self.bmi), 0
+                                            )
+                                            if rows == h:
+                                                arr = np.frombuffer(self.raw_buf, dtype=np.uint8).reshape((h, w, 4))
+                                                bgr = arr[:, :, :3]
+                                                if int(bgr.max()) > 4:
+                                                    self.pw_black_streak = 0
+                                                    return bgr.copy()
+                                        self.pw_black_streak += 1
+
+                                    pt = _WIN_POINT(0, 0)
+                                    if user32.ClientToScreen(hwnd, ctypes.byref(pt)):
+                                        hdc_scr = user32.GetDC(None)
+                                        if hdc_scr:
+                                            try:
+                                                if gdi32.BitBlt(self.hdc_mem, 0, 0, w, h, hdc_scr, pt.x, pt.y, SRCCOPY):
+                                                    rows = gdi32.GetDIBits(
+                                                        self.hdc_mem, self.hbmp, 0, h, self.raw_buf, ctypes.byref(self.bmi), 0
+                                                    )
+                                                    if rows == h:
+                                                        arr = np.frombuffer(self.raw_buf, dtype=np.uint8).reshape((h, w, 4))
+                                                        return arr[:, :, :3].copy()
+                                            finally:
+                                                user32.ReleaseDC(None, hdc_scr)
+                            except Exception as e:
+                                log.debug("Win32 PiP capture failed: %s", e)
+                                self._release_gdi_unlocked()
+                            finally:
+                                try:
+                                    user32.ReleaseDC(hwnd, hdc_win)
+                                except Exception:
+                                    pass
+
+        if ImageGrab is not None:
+            try:
+                im = ImageGrab.grab(bbox=fallback_bbox, all_screens=True).convert("RGB")
+                return np.asarray(im, dtype=np.uint8)[:, :, ::-1].copy()
+            except Exception as e:
+                log.debug("ImageGrab PiP fallback failed: %s", e)
+        return None
+
+
+_pip_capturer = _PipCapturer()
+atexit.register(_pip_capturer.reset)
+
+
+def capture_pip_image(hwnd: int, fallback_bbox: tuple[int, int, int, int]) -> Image.Image | None:
+    bgr = _pip_capturer.capture_bgr(hwnd, fallback_bbox)
+    if bgr is None:
+        return None
+    return Image.fromarray(np.ascontiguousarray(bgr[:, :, ::-1]), "RGB")
 
 
 def _capture_and_encode_pip(hwnd: int, fallback_bbox: tuple[int, int, int, int]) -> bytes:
-    img = capture_pip_image(hwnd, fallback_bbox)
-    if img is None:
+    bgr = _pip_capturer.capture_bgr(hwnd, fallback_bbox)
+    if bgr is None:
         return b""
-    return encode_yt_jpeg(img, YT_JPEG_QUALITY)
+    return encode_yt_bgr(bgr, YT_JPEG_QUALITY, caption=get_active_yt_caption())
 
 
 def img_to_rgb565(img: Image.Image) -> bytes:
@@ -2558,6 +3067,9 @@ async def run_session(link, mgr):
     yt_sent_static_key = None
     yt_was_playing = None
     next_yt_frame = 0.0
+    yt_prefetched_jpg = b""
+    yt_last_sent_jpg = b""
+    yt_last_tx_at = 0.0
     yt_active = False
     scheduler = PageScheduler()
 
@@ -2673,6 +3185,7 @@ async def run_session(link, mgr):
             cmd = _pending_cmds.pop(0)
             if cmd == CMD_SCREEN_OFF:
                 esp_screen_off = True
+                yt_prefetched_jpg = b""
                 log.info("ESP32 screen OFF (power saving)")
                 _refresh_status(last_sent_page or "usage")
             elif cmd == CMD_SCREEN_ON:
@@ -2957,6 +3470,15 @@ async def run_session(link, mgr):
 
             prev_pip_open = (pip_info is not None)
             pip_info = await asyncio.to_thread(find_pip_window)
+            cur_pip_open = (pip_info is not None)
+            if cur_pip_open != prev_pip_open:
+                if cur_pip_open:
+                    log.info("YouTube PiP detected (hwnd=0x%X, bbox=%s)", pip_info[0], pip_info[1])
+                else:
+                    log.info("YouTube PiP closed")
+                    yt_prefetched_jpg = b""
+                    yt_last_sent_jpg = b""
+                    _pip_capturer.reset()
             ys = get_youtube_session(mgr)
             try:
                 yt_is_playing = bool(ys and ys.get_playback_info().playback_status == 4)
@@ -2987,9 +3509,9 @@ async def run_session(link, mgr):
                     log.warning("render_yt_text_banner failed: %s", e)
                 if last_sent_page == "youtube":
                     _refresh_status("youtube")
-            elif (pip_info is not None) != prev_pip_open and last_sent_page == "youtube":
+            elif cur_pip_open != prev_pip_open and last_sent_page == "youtube":
                 _refresh_status("youtube")
-            yt_active = bool(pip_info is not None or yt_is_playing)
+            yt_active = bool(cur_pip_open or yt_is_playing)
             if (
                 pip_info is None
                 and ys is not None
@@ -3053,6 +3575,8 @@ async def run_session(link, mgr):
         if target_page != last_sent_page:
             if target_page == "youtube":
                 next_yt_frame = 0.0
+            else:
+                yt_prefetched_jpg = b""
             if target_page == "stock":
                 stock_sub_idx = 0
                 next_stock_sub_at = mono_now + sub_step
@@ -3068,21 +3592,31 @@ async def run_session(link, mgr):
             last_sent_page = target_page
             _refresh_status(target_page)
 
-        if (
-            last_sent_page == "youtube"
-            and not esp_screen_off
-            and pip_info is not None
-            and time.monotonic() >= next_yt_frame
-        ):
-            jpg = await asyncio.to_thread(_capture_and_encode_pip, pip_info[0], pip_info[1])
-            if jpg and len(jpg) <= 65536:
-                await asyncio.to_thread(send_packet, link, 24, b"\x01" + jpg)
-                yt_sent_static_key = None
-            next_yt_frame = time.monotonic() + (1.0 / YT_FPS)
-
-        await asyncio.sleep(
-            0.005 if (last_sent_page == "youtube" and not esp_screen_off and pip_info is not None) else 0.05
-        )
+        if last_sent_page == "youtube" and not esp_screen_off and pip_info is not None:
+            if time.monotonic() >= next_yt_frame:
+                frame_start = time.monotonic()
+                if not yt_prefetched_jpg:
+                    yt_prefetched_jpg = await asyncio.to_thread(_capture_and_encode_pip, pip_info[0], pip_info[1])
+                cur_jpg = yt_prefetched_jpg
+                yt_prefetched_jpg = b""
+                if cur_jpg and len(cur_jpg) <= 65536:
+                    if cur_jpg == yt_last_sent_jpg and (frame_start - yt_last_tx_at) < 0.5:
+                        yt_prefetched_jpg = await asyncio.to_thread(_capture_and_encode_pip, pip_info[0], pip_info[1])
+                    else:
+                        send_ok, next_jpg = await asyncio.gather(
+                            asyncio.to_thread(send_packet, link, 24, b"\x01" + cur_jpg),
+                            asyncio.to_thread(_capture_and_encode_pip, pip_info[0], pip_info[1]),
+                        )
+                        if send_ok:
+                            yt_last_sent_jpg = cur_jpg
+                            yt_last_tx_at = time.monotonic()
+                            yt_sent_static_key = None
+                        yt_prefetched_jpg = next_jpg or b""
+                next_yt_frame = frame_start + (1.0 / YT_FPS)
+            rem = next_yt_frame - time.monotonic()
+            await asyncio.sleep(0 if rem <= 0.002 else min(0.01, rem))
+        else:
+            await asyncio.sleep(0.05)
 
 
 async def worker_main(fixed_target: str | None):
@@ -3824,6 +4358,7 @@ def run_tray(fixed_target: str | None):
     if _eco_dim_sec > 0 and _eco_off_sec > 0 and _eco_dim_sec >= _eco_off_sec:
         _eco_dim_sec = _eco_off_sec - 1
 
+    start_yt_caption_server()
     t = threading.Thread(target=lambda: asyncio.run(worker_main(fixed_target)), daemon=True)
     t.start()
 

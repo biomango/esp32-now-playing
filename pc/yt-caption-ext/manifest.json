@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "NowPlaying YouTube 字幕同步",
+  "version": "1.0.0",
+  "description": "將 YouTube CC 字幕即時同步至本機 NowPlayingPC 顯示於 ESP32",
+  "host_permissions": [
+    "http://127.0.0.1:5680/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://m.youtube.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

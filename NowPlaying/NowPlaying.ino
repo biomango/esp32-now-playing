@@ -276,6 +276,7 @@ static bool ytHasTextImg = false;
 static bool ytPlaying = false;
 static bool ytFullscreen = false;
 static uint32_t ytLastRxMs = 0;
+static uint8_t ytChromeDirty = 2;
 
 // Pipeline de flush asincrono en Core 0
 static SemaphoreHandle_t semFlushStart = nullptr;
@@ -1794,6 +1795,7 @@ static void renderYoutubeFrame() {
   uint16_t *fb = gfx->getFramebuffer();
 
   if (ytFullscreen && ytHasFrame && ytFrameBuf && fb) {
+    ytChromeDirty = 2;
     for (int y = 0; y < LCD_HEIGHT; y++) {
       int x0 = circleX0[y];
       int x1 = circleX1[y];
@@ -1809,6 +1811,23 @@ static void renderYoutubeFrame() {
         lineBuf[x] = srow[ytFsX[x]];
       }
       memcpy(drow + x0, lineBuf + x0, (size_t)(x1 - x0 + 1) * sizeof(uint16_t));
+    }
+    submitFlush(gfx);
+    return;
+  }
+
+  if (ytChromeDirty == 0 && ytHasFrame && ytFrameBuf && fb) {
+    for (int row = 0; row < YT_H; row++) {
+      int inset = 0;
+      if (row < YT_CORNER_R) inset = ytCornerInset[row];
+      else if (row >= YT_H - YT_CORNER_R) inset = ytCornerInset[YT_H - 1 - row];
+      int copyW = YT_W - inset * 2;
+      if (copyW > 0) {
+        memcpy(
+          fb + (YT_Y0 + row) * LCD_WIDTH + YT_X0 + inset,
+          ytFrameBuf + row * YT_W + inset,
+          (size_t)copyW * sizeof(uint16_t));
+      }
     }
     submitFlush(gfx);
     return;
@@ -1864,6 +1883,7 @@ static void renderYoutubeFrame() {
   }
 
   drawControls(BTN_IDLE_Y, ytPlaying);
+  if (ytChromeDirty > 0) ytChromeDirty--;
   submitFlush(gfx);
 }
 
@@ -1872,6 +1892,7 @@ static void renderActivePage() {
     stLastClockKey = -1;
     clockScreen();
   } else if (activePage == PAGE_YOUTUBE) {
+    ytChromeDirty = 2;
     renderYoutubeFrame();
   } else if (activePage == PAGE_MUSIC) {
     waitFlush();
@@ -2117,6 +2138,7 @@ static void refreshBattery(bool force = false) {
         if (activePage == PAGE_CLOCK) {
           clockScreen();
         } else if (activePage == PAGE_YOUTUBE) {
+          ytChromeDirty = 2;
           if (!ytFullscreen) renderYoutubeFrame();
         } else if (activePage == PAGE_WEATHER) {
           weatherScreen();
@@ -2365,12 +2387,14 @@ static void pollTouch() {
           if (now - lastTapMs >= 200) {
             lastTapMs = now;
             ytFullscreen = false;
+            ytChromeDirty = 2;
             renderYoutubeFrame();
           }
         } else if (activePage == PAGE_YOUTUBE && ytHasFrame && tY0 >= 80 && tY0 < 350) {
           if (now - lastTapMs >= 200) {
             lastTapMs = now;
             ytFullscreen = true;
+            ytChromeDirty = 2;
             renderYoutubeFrame();
           }
         } else if (tY0 >= 356) {
@@ -2393,7 +2417,7 @@ static void pollTouch() {
             activeBtn = btn;
             activeBtnUntil = now + 200;
             sendCtrlCmd(cmd);
-            if (activePage == PAGE_YOUTUBE) renderYoutubeFrame();
+            if (activePage == PAGE_YOUTUBE) { ytChromeDirty = 2; renderYoutubeFrame(); }
             else if (activePage == PAGE_WEATHER) weatherScreen();
             else if (activePage == PAGE_STOCK) stockScreen();
             else if (activePage == PAGE_USAGE) usageScreen();
@@ -2596,8 +2620,6 @@ static void handleStream(Stream *link) {
           lastRotMs = millis();
           lastVidMs = millis();
           renderMusicFrame();
-        } else if (activePage == PAGE_YOUTUBE) {
-          if (!ytFullscreen) renderYoutubeFrame();
         } else if (activePage == PAGE_WEATHER) {
           weatherScreen();
         } else if (activePage == PAGE_STOCK) {
@@ -2901,18 +2923,20 @@ static void handleStream(Stream *link) {
       if (!readN(link, &flags, 1)) return;
       uint32_t jpgLen = len - 1;
       if (!readN(link, ytJpgBuf, jpgLen)) return;
+      link->write(0x06);
       if (ytJpeg->openRAM(ytJpgBuf, (int)jpgLen, ytJpegDrawCb)) {
         ytJpeg->setPixelType(RGB565_LITTLE_ENDIAN);
         int decOk = ytJpeg->decode(0, 0, 0);
         ytJpeg->close();
         if (decOk) {
+          bool newLive = (flags & 0x01) != 0;
+          if (!ytHasFrame || newLive != ytIsLive) ytChromeDirty = 2;
           ytHasFrame = true;
-          ytIsLive = (flags & 0x01) != 0;
+          ytIsLive = newLive;
           ytLastRxMs = millis();
           if (activePage == PAGE_YOUTUBE && !screenOff) renderYoutubeFrame();
         }
       }
-      link->write(0x06);
     } else {
       uint8_t d;
       while (len-- && readN(link, &d, 1)) {}
@@ -2924,6 +2948,7 @@ static void handleStream(Stream *link) {
     bool nowYt = (st != 0);
     if (nowYt != ytPlaying) {
       ytPlaying = nowYt;
+      ytChromeDirty = 2;
       if (activePage == PAGE_YOUTUBE && !ytFullscreen && !screenOff) renderYoutubeFrame();
     }
     link->write(0x06);
@@ -2931,6 +2956,7 @@ static void handleStream(Stream *link) {
     if (ytTextAlpha) {
       if (!readN(link, ytTextAlpha, len)) return;
       ytHasTextImg = true;
+      ytChromeDirty = 2;
       if (activePage == PAGE_YOUTUBE && !ytFullscreen && !screenOff) renderYoutubeFrame();
       link->write(0x06);
     } else {
@@ -2964,7 +2990,7 @@ static void bootPattern() {
 }
 
 void setup() {
-  Serial.setRxBufferSize(32768);
+  Serial.setRxBufferSize(65536);
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);
 
@@ -3079,13 +3105,13 @@ void setup() {
 void loop() {
   pollWifi();
 
+  bool handled = false;
   if (Serial.available() >= 1) {
     handleStream(&Serial);
-    return;
-  }
-  if (wifiClient && wifiClient.connected() && wifiClient.available() >= 1) {
+    handled = true;
+  } else if (wifiClient && wifiClient.connected() && wifiClient.available() >= 1) {
     handleStream(&wifiClient);
-    return;
+    handled = true;
   }
 
   if (otaActive) {
@@ -3095,7 +3121,7 @@ void loop() {
       renderActivePage();
       updatePowerState(true);
     }
-    delay(1);
+    if (!handled) delay(1);
     return;
   }
 
@@ -3117,7 +3143,7 @@ void loop() {
     activeBtn = 0;
     if (!screenOff) {
       if (activePage == PAGE_CLOCK) clockScreen();
-      else if (activePage == PAGE_YOUTUBE) { if (!ytFullscreen) renderYoutubeFrame(); }
+      else if (activePage == PAGE_YOUTUBE) { ytChromeDirty = 2; if (!ytFullscreen) renderYoutubeFrame(); }
       else if (activePage == PAGE_WEATHER) weatherScreen();
       else if (activePage == PAGE_STOCK) stockScreen();
       else if (activePage == PAGE_USAGE) usageScreen();
