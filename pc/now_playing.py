@@ -33,6 +33,10 @@ import urllib.request
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageSequence
+try:
+    from PIL import ImageGrab
+except Exception:
+    ImageGrab = None
 import pystray
 import serial
 from serial.tools import list_ports
@@ -52,6 +56,13 @@ MAX_VID_FRAMES = 48
 TEXT_W = 380
 TEXT_H = 74
 TEXT_SPLIT = 42
+YT_W = 368
+YT_H = 208
+YT_FPS = 15
+YT_JPEG_QUALITY = 68
+YT_TEXT_W = 380
+YT_TEXT_H = 54
+YT_TEXT_SPLIT = 30
 USAGE_EVERY = 20  # seconds between `agy usage --json` polls
 WEATHER_EVERY = 600  # seconds between weather refreshes
 STOCK_EVERY = 60  # seconds between stock/crypto refreshes
@@ -68,8 +79,15 @@ PAGE_USAGE = 0
 PAGE_MUSIC = 1
 PAGE_WEATHER = 2
 PAGE_STOCK = 3
-PAGE_KEY_TO_ID = {"usage": PAGE_USAGE, "music": PAGE_MUSIC, "weather": PAGE_WEATHER, "stock": PAGE_STOCK}
-ALL_PAGE_KEYS = ["music", "usage", "weather", "stock"]
+PAGE_YOUTUBE = 5
+PAGE_KEY_TO_ID = {
+    "usage": PAGE_USAGE,
+    "music": PAGE_MUSIC,
+    "weather": PAGE_WEATHER,
+    "stock": PAGE_STOCK,
+    "youtube": PAGE_YOUTUBE,
+}
+ALL_PAGE_KEYS = ["music", "youtube", "usage", "weather", "stock"]
 
 CMD_PREV = 0x11
 CMD_PLAY = 0x12
@@ -85,12 +103,14 @@ CMD_STOCK_NEXT = 0x1B
 CMD_SWIPE_STOCK_LAST = 0x1C
 CMD_SCREEN_OFF = 0x1D
 CMD_SCREEN_ON = 0x1E
+CMD_SWIPE_YOUTUBE = 0x1F
 SWIPE_CMD_TO_PAGE = {
     CMD_SWIPE_USAGE: "usage",
     CMD_SWIPE_MUSIC: "music",
     CMD_SWIPE_WEATHER: "weather",
     CMD_SWIPE_STOCK: "stock",
     CMD_SWIPE_STOCK_LAST: "stock",
+    CMD_SWIPE_YOUTUBE: "youtube",
 }
 ALL_TOUCH_CMDS = (
     CMD_PREV,
@@ -107,6 +127,7 @@ ALL_TOUCH_CMDS = (
     CMD_SWIPE_STOCK_LAST,
     CMD_SCREEN_OFF,
     CMD_SCREEN_ON,
+    CMD_SWIPE_YOUTUBE,
 )
 
 ECO_MODES = ("off", "auto", "on")
@@ -421,14 +442,19 @@ def persist_settings():
             "eco_brightness": _eco_brightness,
             "eco_dim_sec": _eco_dim_sec,
             "eco_off_sec": _eco_off_sec,
+            "yt_page_migrated": True,
         }
     cfg = load_config()
     cfg.update(snap)
     save_config(cfg)
 
 
-def compute_available_pages(carousel_pages: list[str], is_playing: bool) -> list[str]:
-    avail = [p for p in ALL_PAGE_KEYS if p in carousel_pages and (p != "music" or is_playing)]
+def compute_available_pages(carousel_pages: list[str], is_playing: bool, yt_active: bool = False) -> list[str]:
+    avail = [
+        p
+        for p in ALL_PAGE_KEYS
+        if p in carousel_pages and (p != "music" or is_playing) and (p != "youtube" or yt_active)
+    ]
     return avail if avail else ["usage"]
 
 
@@ -436,6 +462,8 @@ class PageScheduler:
     def __init__(self):
         self.cur_page: str | None = None
         self.prev_playing: bool = False
+        self.prev_yt_active: bool = False
+        self.prev_pip_open: bool = False
         self.next_switch: float = 0.0
         self.swipe_hold: bool = False
         self.swipe_hold_until: float = 0.0
@@ -443,6 +471,8 @@ class PageScheduler:
     def reset(self):
         self.cur_page = None
         self.prev_playing = False
+        self.prev_yt_active = False
+        self.prev_pip_open = False
         self.next_switch = 0.0
         self.swipe_hold = False
         self.swipe_hold_until = 0.0
@@ -465,6 +495,8 @@ class PageScheduler:
         carousel_pages: list[str],
         is_playing: bool,
         force_recalc: bool = False,
+        yt_active: bool = False,
+        pip_open: bool = False,
     ) -> str:
         interval = normalize_carousel_interval(carousel_interval)
         if switch_mode == "manual":
@@ -473,22 +505,42 @@ class PageScheduler:
             target = manual_page if manual_page in PAGE_KEY_TO_ID else "usage"
             self.cur_page = target
             self.prev_playing = is_playing
+            self.prev_yt_active = yt_active
+            self.prev_pip_open = pip_open
             return target
 
         if not carousel_enabled:
-            if force_recalc or is_playing != self.prev_playing:
+            if (
+                force_recalc
+                or is_playing != self.prev_playing
+                or yt_active != self.prev_yt_active
+                or pip_open != self.prev_pip_open
+            ):
                 self.swipe_hold = False
             if self.swipe_hold and self.cur_page in PAGE_KEY_TO_ID:
                 self.prev_playing = is_playing
+                self.prev_yt_active = yt_active
+                self.prev_pip_open = pip_open
                 return self.cur_page
-            target = "music" if is_playing else "usage"
+            if pip_open or (yt_active and not is_playing):
+                target = "youtube"
+            elif is_playing:
+                target = "music"
+            else:
+                target = "usage"
             self.cur_page = target
             self.prev_playing = is_playing
+            self.prev_yt_active = yt_active
+            self.prev_pip_open = pip_open
             return target
 
         self.swipe_hold = False
-        avail = compute_available_pages(carousel_pages, is_playing)
-        if is_playing and not self.prev_playing and "music" in avail:
+        avail = compute_available_pages(carousel_pages, is_playing, yt_active)
+        if pip_open and not self.prev_pip_open and "youtube" in avail:
+            self.cur_page = "youtube"
+            self.next_switch = now + interval
+            self.swipe_hold_until = 0.0
+        elif is_playing and not self.prev_playing and "music" in avail:
             self.cur_page = "music"
             self.next_switch = now + interval
             self.swipe_hold_until = 0.0
@@ -513,6 +565,8 @@ class PageScheduler:
             self.swipe_hold_until = 0.0
 
         self.prev_playing = is_playing
+        self.prev_yt_active = yt_active
+        self.prev_pip_open = pip_open
         return self.cur_page
 
 
@@ -961,6 +1015,331 @@ def get_spotify_session(mgr):
     except Exception as e:
         log.warning("get_sessions error: %s", e)
     return None
+
+
+BROWSER_EXES = {
+    "chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe",
+    "vivaldi.exe", "arc.exe", "zen.exe", "waterfox.exe", "floorp.exe",
+    "librewolf.exe", "chromium.exe", "yandex.exe",
+}
+PIP_TITLE_KEYWORDS = (
+    "picture in picture",
+    "picture-in-picture",
+    "子母畫面",
+    "畫中畫",
+    "画中画",
+    "ピクチャー イン ピクチャー",
+    "ピクチャーインピクチャー",
+    "픽처 인 픽처",
+    "video popout",
+)
+PIP_REJECT_KEYWORDS = (
+    "devtools",
+    "developer tools",
+    "extensions",
+    "settings",
+    "new tab",
+    "新分頁",
+    "設定",
+    "擴充功能",
+)
+YT_PWA_IDS = ("youtube", "agimnkijcaahngcdmfeangaknmldooml", "308046b0af4a39cb")
+YT_BROWSER_IDS = (
+    "chrome", "msedge", "edge", "firefox", "brave", "opera", "vivaldi", "arc", "zen", "chromium",
+)
+
+
+def get_youtube_session(mgr):
+    best = None
+    best_score = -1
+    try:
+        for s in mgr.get_sessions():
+            app_id = (s.source_app_user_model_id or "").lower()
+            if not app_id or "spotify" in app_id:
+                continue
+            is_pwa = any(k in app_id for k in YT_PWA_IDS)
+            is_browser = any(k in app_id for k in YT_BROWSER_IDS)
+            if not (is_pwa or is_browser):
+                continue
+            try:
+                playing = int(s.get_playback_info().playback_status == 4)
+            except Exception:
+                playing = 0
+            score = playing * 2 + (1 if is_pwa else 0)
+            if score > best_score:
+                best_score = score
+                best = s
+    except Exception as e:
+        log.warning("get_youtube_session error: %s", e)
+    return best
+
+
+def render_yt_text_banner(title: str, channel: str) -> bytes:
+    img_t = Image.new("L", (YT_TEXT_W, YT_TEXT_SPLIT), 0)
+    img_c = Image.new("L", (YT_TEXT_W, YT_TEXT_H - YT_TEXT_SPLIT), 0)
+    f_title = _load_font(22, bold=True)
+    f_chan = _load_font(17, bold=True)
+    _draw_centered_l(img_t, title, f_title, YT_TEXT_W - 14)
+    _draw_centered_l(img_c, channel, f_chan, YT_TEXT_W - 20)
+    arr = np.vstack([np.asarray(img_t, dtype=np.uint8), np.asarray(img_c, dtype=np.uint8)])
+    q = ((arr.astype(np.uint16) * 15 + 127) // 255).astype(np.uint8)
+    packed = (q[:, 0::2] << 4) | q[:, 1::2]
+    return packed.tobytes()
+
+
+def encode_yt_jpeg(img: Image.Image, quality: int = YT_JPEG_QUALITY) -> bytes:
+    rgb = img.convert("RGB")
+    sw, sh = rgb.size
+    if sw <= 0 or sh <= 0:
+        return b""
+    scale = min(YT_W / sw, YT_H / sh)
+    nw = max(1, min(YT_W, int(round(sw * scale))))
+    nh = max(1, min(YT_H, int(round(sh * scale))))
+    resized = rgb.resize((nw, nh), Image.BILINEAR)
+    canvas = Image.new("RGB", (YT_W, YT_H), (0, 0, 0))
+    canvas.paste(resized, ((YT_W - nw) // 2, (YT_H - nh) // 2))
+    buf = BytesIO()
+    canvas.save(
+        buf,
+        format="JPEG",
+        quality=max(30, min(95, int(quality))),
+        progressive=False,
+        optimize=False,
+        subsampling=2,
+    )
+    return buf.getvalue()
+
+
+def classify_pip_candidate(
+    exe_name: str,
+    class_name: str,
+    title: str,
+    is_topmost: bool,
+    has_owner: bool,
+    w: int,
+    h: int,
+    screen_w: int,
+    screen_h: int,
+) -> int:
+    if w < 120 or h < 80:
+        return 0
+    if screen_w > 0 and w > int(screen_w * 0.72):
+        return 0
+    if screen_h > 0 and h > int(screen_h * 0.72):
+        return 0
+    exe = (exe_name or "").strip().lower()
+    cls = (class_name or "").strip()
+    tlow = (title or "").strip().lower()
+    has_pip_title = any(k in tlow for k in PIP_TITLE_KEYWORDS)
+    if exe in BROWSER_EXES and has_pip_title:
+        return 3
+    if is_topmost and has_pip_title:
+        return 2
+    if (
+        exe in BROWSER_EXES
+        and cls in ("Chrome_WidgetWin_1", "MozillaDialogClass", "MozillaWindowClass")
+        and is_topmost
+        and not has_owner
+        and not any(k in tlow for k in PIP_REJECT_KEYWORDS)
+    ):
+        ar = w / float(h)
+        max_w = max(160, int(screen_w * 0.65)) if screen_w > 0 else 1280
+        max_h = max(120, int(screen_h * 0.65)) if screen_h > 0 else 720
+        if 0.45 <= ar <= 3.2 and w <= max_w and h <= max_h:
+            return 1
+    return 0
+
+
+class _WIN_RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", ctypes.c_uint32),
+        ("biWidth", ctypes.c_int32),
+        ("biHeight", ctypes.c_int32),
+        ("biPlanes", ctypes.c_uint16),
+        ("biBitCount", ctypes.c_uint16),
+        ("biCompression", ctypes.c_uint32),
+        ("biSizeImage", ctypes.c_uint32),
+        ("biXPelsPerMeter", ctypes.c_int32),
+        ("biYPelsPerMeter", ctypes.c_int32),
+        ("biClrUsed", ctypes.c_uint32),
+        ("biClrImportant", ctypes.c_uint32),
+    ]
+
+
+class _BITMAPINFO(ctypes.Structure):
+    _fields_ = [
+        ("bmiHeader", _BITMAPINFOHEADER),
+        ("bmiColors", ctypes.c_uint32 * 3),
+    ]
+
+
+def _win32_exe_name(pid: int) -> str:
+    if sys.platform != "win32" or pid <= 0:
+        return ""
+    k32 = ctypes.windll.kernel32
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        size = ctypes.c_uint32(len(buf))
+        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return os.path.basename(buf.value)
+        return ""
+    finally:
+        k32.CloseHandle(h)
+
+
+def find_pip_window() -> tuple[int, tuple[int, int, int, int]] | None:
+    if sys.platform != "win32":
+        return None
+    user32 = ctypes.windll.user32
+    dwmapi = getattr(ctypes.windll, "dwmapi", None)
+    GWL_EXSTYLE = -20
+    WS_EX_TOPMOST = 0x00000008
+    GW_OWNER = 4
+    DWMWA_EXTENDED_FRAME_BOUNDS = 9
+
+    screen_w = int(user32.GetSystemMetrics(0))
+    screen_h = int(user32.GetSystemMetrics(1))
+    candidates: list[tuple[int, int, int, tuple[int, int, int, int]]] = []
+
+    ENUM_PROC = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+    def _cb(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+            return 1
+        rect = _WIN_RECT()
+        got_rect = False
+        if dwmapi is not None:
+            try:
+                if dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), ctypes.sizeof(rect)) == 0:
+                    got_rect = True
+            except Exception:
+                got_rect = False
+        if not got_rect and not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return 1
+        w = int(rect.right - rect.left)
+        h = int(rect.bottom - rect.top)
+        if w < 120 or h < 80:
+            return 1
+
+        cls_buf = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, cls_buf, len(cls_buf))
+        title_buf = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, title_buf, len(title_buf))
+        exstyle = int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE))
+        is_topmost = (exstyle & WS_EX_TOPMOST) != 0
+        has_owner = bool(user32.GetWindow(hwnd, GW_OWNER))
+
+        pid = ctypes.c_uint32(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        exe = _win32_exe_name(int(pid.value))
+
+        tier = classify_pip_candidate(
+            exe, cls_buf.value, title_buf.value, is_topmost, has_owner, w, h, screen_w, screen_h
+        )
+        if tier > 0:
+            candidates.append((tier, w * h, int(hwnd), (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))))
+        return 1
+
+    try:
+        user32.EnumWindows(ENUM_PROC(_cb), 0)
+    except Exception as e:
+        log.debug("EnumWindows PiP scan failed: %s", e)
+        return None
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    _, _, hwnd, bbox = candidates[0]
+    return hwnd, bbox
+
+
+def capture_pip_image(hwnd: int, fallback_bbox: tuple[int, int, int, int]) -> Image.Image | None:
+    if sys.platform != "win32":
+        return None
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    rect = _WIN_RECT()
+    if user32.GetClientRect(hwnd, ctypes.byref(rect)):
+        w = int(rect.right - rect.left)
+        h = int(rect.bottom - rect.top)
+        if w >= 64 and h >= 40:
+            hdc_win = user32.GetDC(hwnd)
+            if hdc_win:
+                hdc_mem = None
+                hbmp = None
+                old_obj = None
+                try:
+                    hdc_mem = gdi32.CreateCompatibleDC(hdc_win)
+                    if hdc_mem:
+                        hbmp = gdi32.CreateCompatibleBitmap(hdc_win, w, h)
+                        if hbmp:
+                            old_obj = gdi32.SelectObject(hdc_mem, hbmp)
+                            ok = user32.PrintWindow(hwnd, hdc_mem, 3)
+                            if not ok:
+                                ok = user32.PrintWindow(hwnd, hdc_mem, 2)
+                            if ok:
+                                bmi = _BITMAPINFO()
+                                bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+                                bmi.bmiHeader.biWidth = w
+                                bmi.bmiHeader.biHeight = -h
+                                bmi.bmiHeader.biPlanes = 1
+                                bmi.bmiHeader.biBitCount = 32
+                                bmi.bmiHeader.biCompression = 0
+                                raw_buf = ctypes.create_string_buffer(w * h * 4)
+                                rows = gdi32.GetDIBits(hdc_mem, hbmp, 0, h, raw_buf, ctypes.byref(bmi), 0)
+                                if rows == h:
+                                    arr = np.frombuffer(raw_buf, dtype=np.uint8).reshape((h, w, 4))
+                                    rgb = arr[:, :, 2::-1].copy()
+                                    if int(rgb.max()) > 4:
+                                        return Image.fromarray(rgb, "RGB")
+                except Exception as e:
+                    log.debug("PrintWindow PiP capture failed: %s", e)
+                finally:
+                    if hdc_mem and old_obj:
+                        try:
+                            gdi32.SelectObject(hdc_mem, old_obj)
+                        except Exception:
+                            pass
+                    if hbmp:
+                        try:
+                            gdi32.DeleteObject(hbmp)
+                        except Exception:
+                            pass
+                    if hdc_mem:
+                        try:
+                            gdi32.DeleteDC(hdc_mem)
+                        except Exception:
+                            pass
+                    try:
+                        user32.ReleaseDC(hwnd, hdc_win)
+                    except Exception:
+                        pass
+
+    if ImageGrab is not None:
+        try:
+            return ImageGrab.grab(bbox=fallback_bbox, all_screens=True).convert("RGB")
+        except Exception as e:
+            log.debug("ImageGrab PiP fallback failed: %s", e)
+    return None
+
+
+def _capture_and_encode_pip(hwnd: int, fallback_bbox: tuple[int, int, int, int]) -> bytes:
+    img = capture_pip_image(hwnd, fallback_bbox)
+    if img is None:
+        return b""
+    return encode_yt_jpeg(img, YT_JPEG_QUALITY)
 
 
 def img_to_rgb565(img: Image.Image) -> bytes:
@@ -1856,7 +2235,7 @@ def send_stock(link, rgb565: bytes, sub_idx: int = 0, total_pages: int = 1) -> b
     return send_packet(link, 18, bytes([si, tp]))
 
 
-async def handle_cmd(cmd: int, mgr):
+async def handle_cmd(cmd: int, mgr, active_page: str = "music"):
     if cmd == CMD_VOLDN:
         send_media_key(VK_VOLUME_DOWN)
         log.info("Touch cmd 0x14 (Vol-)")
@@ -1866,7 +2245,11 @@ async def handle_cmd(cmd: int, mgr):
         log.info("Touch cmd 0x15 (Vol+)")
         return
 
-    s = get_spotify_session(mgr)
+    if active_page == "youtube":
+        sessions = [get_youtube_session(mgr), get_spotify_session(mgr)]
+    else:
+        sessions = [get_spotify_session(mgr), get_youtube_session(mgr)]
+    s = next((x for x in sessions if x is not None), None)
     ok = False
     try:
         if s is not None:
@@ -1877,12 +2260,12 @@ async def handle_cmd(cmd: int, mgr):
             elif cmd == CMD_NEXT:
                 ok = await s.try_skip_next_async()
     except Exception as e:
-        log.warning("winsdk Spotify control error: %s", e)
+        log.warning("winsdk media control error (%s): %s", active_page, e)
     if not ok:
         vk = {CMD_PREV: VK_MEDIA_PREV_TRACK, CMD_PLAY: VK_MEDIA_PLAY_PAUSE, CMD_NEXT: VK_MEDIA_NEXT_TRACK}.get(cmd)
         if vk is not None:
             send_media_key(vk)
-    log.info("Touch cmd 0x%02X handled (spotify=%s)", cmd, ok)
+    log.info("Touch cmd 0x%02X handled (page=%s, ok=%s)", cmd, active_page, ok)
 
 
 def drain_touch_cmds(link):
@@ -2167,6 +2550,15 @@ async def run_session(link, mgr):
     deferred_weather = False
     deferred_stock = False
     deferred_page_recalc = False
+    pip_info = None
+    yt_is_playing = False
+    yt_title = ""
+    yt_channel = ""
+    yt_last_meta = None
+    yt_sent_static_key = None
+    yt_was_playing = None
+    next_yt_frame = 0.0
+    yt_active = False
     scheduler = PageScheduler()
 
     def sync_standalone_cfg(city_key: str, car_on: bool, car_sec: int, stocks: list[str], force_log: bool = False):
@@ -2243,6 +2635,12 @@ async def run_session(link, mgr):
                 set_status(f"Spotify: {cur_song_label}{suffix}", connected=True)
             else:
                 set_status(f"Connected ({link.label}) - Music{suffix}", connected=True)
+        elif page == "youtube":
+            t_part = f": {yt_title}" if yt_title else ""
+            if pip_info is not None:
+                set_status(f"Connected ({link.label}) - YouTube [子母畫面串流]{t_part}{suffix}", connected=True)
+            else:
+                set_status(f"Connected ({link.label}) - YouTube{t_part}{suffix}", connected=True)
         elif page == "weather":
             w = _cached_weather_info
             if w:
@@ -2314,6 +2712,8 @@ async def run_session(link, mgr):
                 mono_swipe = time.monotonic()
                 scheduler.apply_swipe(swiped, mono_swipe, cur_sec)
                 last_sent_page = swiped
+                if swiped == "youtube":
+                    next_yt_frame = 0.0
                 if swiped == "stock":
                     total_p = len(_cached_stock_pages)
                     want_idx = (total_p - 1) if (cmd == CMD_SWIPE_STOCK_LAST and total_p > 0) else 0
@@ -2351,7 +2751,7 @@ async def run_session(link, mgr):
                 log.info("Touch stock subpage -> %d/%d", stock_sub_idx + 1, max(1, len(_cached_stock_pages)))
             else:
                 esp_screen_off = False
-                await handle_cmd(cmd, mgr)
+                await handle_cmd(cmd, mgr, last_sent_page or "music")
 
         creds = None
         new_vid = None
@@ -2555,13 +2955,66 @@ async def run_session(link, mgr):
                         except Exception:
                             send_packet(link, 3, b"")
 
+            prev_pip_open = (pip_info is not None)
+            pip_info = await asyncio.to_thread(find_pip_window)
+            ys = get_youtube_session(mgr)
+            try:
+                yt_is_playing = bool(ys and ys.get_playback_info().playback_status == 4)
+            except Exception:
+                yt_is_playing = False
+            if yt_is_playing != yt_was_playing:
+                yt_was_playing = yt_is_playing
+                send_packet(link, 25, bytes([1 if yt_is_playing else 0]))
+            yt_thumb_ref = None
+            if ys is not None:
+                try:
+                    py = await ys.try_get_media_properties_async()
+                    yt_title = (py.title or "").strip()
+                    yt_channel = (py.artist or "").strip()
+                    yt_thumb_ref = py.thumbnail
+                except Exception as e:
+                    log.debug("YouTube media properties error: %s", e)
+            else:
+                yt_title = ""
+                yt_channel = ""
+            yt_meta = (yt_title, yt_channel)
+            if yt_meta != yt_last_meta:
+                yt_last_meta = yt_meta
+                try:
+                    yt_banner = render_yt_text_banner(yt_title, yt_channel)
+                    send_packet(link, 26, yt_banner)
+                except Exception as e:
+                    log.warning("render_yt_text_banner failed: %s", e)
+                if last_sent_page == "youtube":
+                    _refresh_status("youtube")
+            elif (pip_info is not None) != prev_pip_open and last_sent_page == "youtube":
+                _refresh_status("youtube")
+            yt_active = bool(pip_info is not None or yt_is_playing)
+            if (
+                pip_info is None
+                and ys is not None
+                and yt_thumb_ref is not None
+                and last_sent_page == "youtube"
+                and not esp_screen_off
+                and yt_sent_static_key != yt_meta
+            ):
+                try:
+                    raw_thumb = await read_thumb(yt_thumb_ref)
+                    if raw_thumb:
+                        jpg = await asyncio.to_thread(encode_yt_jpeg, Image.open(BytesIO(raw_thumb)))
+                        if jpg and len(jpg) <= 65536:
+                            await asyncio.to_thread(send_packet, link, 24, b"\x00" + jpg)
+                            yt_sent_static_key = yt_meta
+                except Exception as e:
+                    log.debug("YouTube static thumbnail failed: %s", e)
+
         mono_now = time.monotonic()
         sub_step = normalize_carousel_interval(cur_carousel_sec)
         if last_sent_page == "stock" and not do_page_recalc and len(_cached_stock_pages) > 1:
             multi_carousel = (
                 cur_switch_mode == "auto"
                 and cur_carousel_on
-                and len(compute_available_pages(cur_carousel_pages, is_playing)) > 1
+                and len(compute_available_pages(cur_carousel_pages, is_playing, yt_active)) > 1
             )
             if mono_now >= next_stock_sub_at:
                 if multi_carousel:
@@ -2594,8 +3047,12 @@ async def run_session(link, mgr):
             cur_carousel_pages,
             is_playing,
             force_recalc=do_page_recalc,
+            yt_active=yt_active,
+            pip_open=(pip_info is not None),
         )
         if target_page != last_sent_page:
+            if target_page == "youtube":
+                next_yt_frame = 0.0
             if target_page == "stock":
                 stock_sub_idx = 0
                 next_stock_sub_at = mono_now + sub_step
@@ -2611,7 +3068,21 @@ async def run_session(link, mgr):
             last_sent_page = target_page
             _refresh_status(target_page)
 
-        await asyncio.sleep(0.05)
+        if (
+            last_sent_page == "youtube"
+            and not esp_screen_off
+            and pip_info is not None
+            and time.monotonic() >= next_yt_frame
+        ):
+            jpg = await asyncio.to_thread(_capture_and_encode_pip, pip_info[0], pip_info[1])
+            if jpg and len(jpg) <= 65536:
+                await asyncio.to_thread(send_packet, link, 24, b"\x01" + jpg)
+                yt_sent_static_key = None
+            next_yt_frame = time.monotonic() + (1.0 / YT_FPS)
+
+        await asyncio.sleep(
+            0.005 if (last_sent_page == "youtube" and not esp_screen_off and pip_info is not None) else 0.05
+        )
 
 
 async def worker_main(fixed_target: str | None):
@@ -2710,6 +3181,7 @@ def open_settings_dialog():
 
             man_btns = [
                 tk.Radiobutton(f_mode, text="Spotify 音樂", variable=manual_var, value="music"),
+                tk.Radiobutton(f_mode, text="YouTube 影片", variable=manual_var, value="youtube"),
                 tk.Radiobutton(f_mode, text="AI 額度", variable=manual_var, value="usage"),
                 tk.Radiobutton(f_mode, text="天氣狀況", variable=manual_var, value="weather"),
                 tk.Radiobutton(f_mode, text="股票 / 虛擬幣", variable=manual_var, value="stock"),
@@ -2728,11 +3200,13 @@ def open_settings_dialog():
 
             tk.Label(f_car, text="輪播畫面：").grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 2))
             var_pg_music = tk.BooleanVar(value="music" in init_car_pages)
+            var_pg_youtube = tk.BooleanVar(value="youtube" in init_car_pages)
             var_pg_usage = tk.BooleanVar(value="usage" in init_car_pages)
             var_pg_weather = tk.BooleanVar(value="weather" in init_car_pages)
             var_pg_stock = tk.BooleanVar(value="stock" in init_car_pages)
             car_chks = [
                 tk.Checkbutton(f_car, text="Spotify 音樂（播放時）", variable=var_pg_music),
+                tk.Checkbutton(f_car, text="YouTube 影片（播放 / 子母畫面）", variable=var_pg_youtube),
                 tk.Checkbutton(f_car, text="AI 額度", variable=var_pg_usage),
                 tk.Checkbutton(f_car, text="天氣狀況", variable=var_pg_weather),
                 tk.Checkbutton(f_car, text="股票 / 虛擬幣", variable=var_pg_stock),
@@ -2741,7 +3215,7 @@ def open_settings_dialog():
                 c.grid(row=2 + idx // 2, column=idx % 2, sticky="w", padx=(10 if (idx % 2) == 0 else 8, 8))
 
             f_int = tk.Frame(f_car)
-            f_int.grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 2))
+            f_int.grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 2))
             tk.Label(f_int, text="切換間隔（秒）：").pack(side="left")
             sec_var = tk.StringVar(value=str(init_car_sec))
             sp_sec = tk.Spinbox(f_int, from_=3, to=3600, textvariable=sec_var, width=6)
@@ -2944,6 +3418,8 @@ def open_settings_dialog():
                 pages = []
                 if var_pg_music.get():
                     pages.append("music")
+                if var_pg_youtube.get():
+                    pages.append("youtube")
                 if var_pg_usage.get():
                     pages.append("usage")
                 if var_pg_weather.get():
@@ -3335,6 +3811,9 @@ def run_tray(fixed_target: str | None):
     _carousel_pages = normalize_carousel_pages(cfg.get("carousel_pages"))
     if "stock_symbols" not in cfg and _carousel_pages == ["music", "usage", "weather"]:
         _carousel_pages.append("stock")
+    if "yt_page_migrated" not in cfg and "youtube" not in _carousel_pages:
+        ins_idx = _carousel_pages.index("music") + 1 if "music" in _carousel_pages else 0
+        _carousel_pages.insert(ins_idx, "youtube")
     _weather_city = str(cfg.get("weather_city", "")).strip()
     _stock_symbols = normalize_stock_symbols(cfg.get("stock_symbols"))
     _brightness = normalize_brightness(cfg.get("brightness", 70))
@@ -3449,6 +3928,12 @@ def run_tray(fixed_target: str | None):
             "手動: Spotify 音樂",
             lambda icon, item: set_switch_mode("manual", "music"),
             checked=lambda item: _switch_mode == "manual" and _manual_page == "music",
+            radio=True,
+        ),
+        pystray.MenuItem(
+            "手動: YouTube 影片",
+            lambda icon, item: set_switch_mode("manual", "youtube"),
+            checked=lambda item: _switch_mode == "manual" and _manual_page == "youtube",
             radio=True,
         ),
         pystray.MenuItem(
