@@ -517,7 +517,6 @@ class PageScheduler:
             if (
                 force_recalc
                 or is_playing != self.prev_playing
-                or yt_active != self.prev_yt_active
                 or pip_open != self.prev_pip_open
             ):
                 self.swipe_hold = False
@@ -526,7 +525,7 @@ class PageScheduler:
                 self.prev_yt_active = yt_active
                 self.prev_pip_open = pip_open
                 return self.cur_page
-            if pip_open or (yt_active and not is_playing):
+            if pip_open:
                 target = "youtube"
             elif is_playing:
                 target = "music"
@@ -539,7 +538,7 @@ class PageScheduler:
             return target
 
         self.swipe_hold = False
-        avail = compute_available_pages(carousel_pages, is_playing, yt_active)
+        avail = compute_available_pages(carousel_pages, is_playing, pip_open)
         if pip_open and not self.prev_pip_open and "youtube" in avail:
             self.cur_page = "youtube"
             self.next_switch = now + interval
@@ -3511,7 +3510,7 @@ async def run_session(link, mgr):
                     _refresh_status("youtube")
             elif cur_pip_open != prev_pip_open and last_sent_page == "youtube":
                 _refresh_status("youtube")
-            yt_active = bool(cur_pip_open or yt_is_playing)
+            yt_active = bool(cur_pip_open)
             if (
                 pip_info is None
                 and ys is not None
@@ -3740,7 +3739,7 @@ def open_settings_dialog():
             var_pg_stock = tk.BooleanVar(value="stock" in init_car_pages)
             car_chks = [
                 tk.Checkbutton(f_car, text="Spotify 音樂（播放時）", variable=var_pg_music),
-                tk.Checkbutton(f_car, text="YouTube 影片（播放 / 子母畫面）", variable=var_pg_youtube),
+                tk.Checkbutton(f_car, text="YouTube 影片（偵測到子母畫面時）", variable=var_pg_youtube),
                 tk.Checkbutton(f_car, text="AI 額度", variable=var_pg_usage),
                 tk.Checkbutton(f_car, text="天氣狀況", variable=var_pg_weather),
                 tk.Checkbutton(f_car, text="股票 / 虛擬幣", variable=var_pg_stock),
